@@ -327,7 +327,7 @@ export class PlaylistUpdater {
           if (c.artist.toLowerCase().trim() === artist.toLowerCase().trim()) {
             c.trackIds = topTracks;
             c.spotifyId = artistId || undefined;
-            if (imageUrl) c.artistImageUrl = imageUrl;
+            if (imageUrl && !c.artistImageUrl) c.artistImageUrl = imageUrl;
             if (artistResult?.genres && artistResult.genres.length > 0) {
               c.genres = artistResult.genres;
             }

@@ -78,6 +78,16 @@ export class SongkickService {
             }
           });
 
+          // Extract image URL
+          let artistImageUrl: string | undefined = undefined;
+          const imgElem = $(element).find('.artist-profile-image');
+          if (imgElem.length > 0) {
+            const rawUrl = imgElem.attr('data-src') || imgElem.attr('src');
+            if (rawUrl && !rawUrl.includes('default-artist.png')) {
+              artistImageUrl = rawUrl.startsWith('//') ? `https:${rawUrl}` : rawUrl;
+            }
+          }
+
           // Add a Concert entry for each artist in this show
           artistsList.forEach(artist => {
             concerts.push({
@@ -87,6 +97,7 @@ export class SongkickService {
               hasTime,
               ticketUrl,
               listingUrl: ticketUrl,
+              artistImageUrl,
               source: 'Songkick'
             });
           });

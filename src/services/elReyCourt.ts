@@ -25,53 +25,70 @@ export class ElReyCourtService {
       let siteId = $('body').attr('data-site-id') || 'bb8e931aed4f4596bef5dac4eb0e6248';
       let renderId = 'b194d56f013946e5b103b0ed8aae901d'; // fallback
       
-      // Look for the block with data-collections
-      const collectionElem = $('[data-collections]').first();
+      // Look for the block with data-collections of type "events"
       let queryParams: any = null;
       
-      if (collectionElem.length > 0) {
-        const base64Data = collectionElem.attr('data-collections');
+      $('[data-collections]').each((_, elem) => {
+        const base64Data = $(elem).attr('data-collections');
         if (base64Data) {
           try {
             const jsonStr = Buffer.from(base64Data, 'base64').toString('utf8');
-            queryParams = JSON.parse(jsonStr);
-            if (queryParams.design?.siteId) siteId = queryParams.design.siteId;
-            if (queryParams.design?.renderId) renderId = queryParams.design.renderId;
+            const parsed = JSON.parse(jsonStr);
+            if (parsed.type === 'events') {
+              queryParams = parsed;
+              if (parsed.design?.siteId) siteId = parsed.design.siteId;
+              if (parsed.design?.renderId) renderId = parsed.design.renderId;
+            }
           } catch (e: any) {
             console.warn('Failed to parse base64 data-collections from El Rey Court page:', e.message);
           }
         }
-      }
+      });
       
-      // If we couldn't parse the config, construct a fallback
-      if (!queryParams) {
-        queryParams = {
+      // Construct the payload for the SpaceCrafted content API
+      let payload: any = null;
+      if (queryParams && queryParams.type === 'events') {
+        payload = {
           query: {
-            snapshot: 'published',
-            limit: 16,
-            sort: false,
-            asc: true
+            snapshot: queryParams.params?.query?.snapshot || 'published',
+            limit: 100, // fetch up to 100 events to handle infinite scroll
+            sort: queryParams.params?.query?.sort || false,
+            asc: queryParams.params?.query?.asc || true
+          },
+          layouts: {
+            gridView1: null
           },
           design: {
-            siteId,
-            renderId
+            siteId: queryParams.params?.design?.siteId || siteId,
+            renderId: queryParams.params?.design?.renderId || renderId
+          }
+        };
+      } else {
+        // Fallback or constructed queryParams
+        payload = {
+          query: {
+            snapshot: queryParams?.query?.snapshot || 'published',
+            limit: 100,
+            sort: queryParams?.query?.sort || false,
+            asc: queryParams?.query?.asc || true
+          },
+          layouts: {
+            gridView1: null
+          },
+          design: {
+            siteId: queryParams?.design?.siteId || siteId,
+            renderId: queryParams?.design?.renderId || renderId
           }
         };
       }
       
-      // Modify query parameters to fetch up to 100 events to handle infinite scroll
-      queryParams.query.limit = 100;
-      queryParams.layouts = {
-        gridView1: null
-      };
-      
       // Generate SHA-256 signature hash expected by SpaceCrafted
-      const sig = this.generateSignature(siteId, 'events', queryParams);
+      const sig = this.generateSignature(siteId, 'events', payload);
       
       // Post to the SpaceCrafted content API
       const apiUrl = `https://content.spacecrafted.com/${siteId}/c/events/${sig}`;
       console.log(`Querying El Rey Court collection API with limit 100...`);
-      const apiResponse = await axios.post(apiUrl, queryParams, {
+      const apiResponse = await axios.post(apiUrl, payload, {
         headers: {
           'Content-Type': 'application/json',
           'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
@@ -129,6 +146,7 @@ export class ElReyCourtService {
         
         // Fetch detailed description from detail page
         let description: string | undefined = undefined;
+        let artistImageUrl: string | undefined = undefined;
         if (path) {
           try {
             const detailResponse = await axios.get(listingUrl, {
@@ -145,6 +163,10 @@ export class ElReyCourtService {
                 description = cleanedText;
               }
             }
+            const imageUrl = $detail('.eventColl-img img').attr('src');
+            if (imageUrl) {
+              artistImageUrl = imageUrl;
+            }
           } catch (err: any) {
             console.error(`Error fetching detail page for El Rey Court event ${path}:`, err.message);
           }
@@ -159,6 +181,7 @@ export class ElReyCourtService {
           sourceEventId: path.replace(/^\/event\//, ''),
           sourceEventSlug: path.replace(/^\/event\//, ''),
           description,
+          artistImageUrl,
           source: 'El Rey Court'
         });
       }

@@ -98,6 +98,16 @@ export class Lensic360Service {
           const subArtistText = subH6.length > 0 ? subH6.text().trim() : '';
           const description = subArtistText ? `Opener: ${subArtistText}` : undefined;
 
+          // Extract image URL from flyer
+          let artistImageUrl: string | undefined = undefined;
+          const modalFlyer = $(elem).find('.modal-flyer');
+          if (modalFlyer.length > 0) {
+            const rawUrl = modalFlyer.attr('src');
+            if (rawUrl) {
+              artistImageUrl = rawUrl.replace(/w_90,h_120,c_fill/g, 'w_800,c_limit');
+            }
+          }
+
           // Push the main artist
           const key = `${id}_${artistText.toLowerCase()}`;
           if (!concertsMap.has(key)) {
@@ -109,6 +119,7 @@ export class Lensic360Service {
               ticketUrl: ticketUrl || undefined,
               sourceEventId: id,
               description,
+              artistImageUrl,
               source: 'Lensic 360'
             });
           }
@@ -130,6 +141,7 @@ export class Lensic360Service {
                     ticketUrl: ticketUrl || undefined,
                     sourceEventId: id,
                     description,
+                    artistImageUrl,
                     source: 'Lensic 360'
                   });
                 }

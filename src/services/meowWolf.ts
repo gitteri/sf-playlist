@@ -93,6 +93,8 @@ export class MeowWolfService {
           }
         }
         
+        const artistImageUrl = event.image || undefined;
+        
         // Add a Concert entry for each artist in this show
         for (const artist of artistsList) {
           concerts.push({
@@ -104,6 +106,7 @@ export class MeowWolfService {
             sourceEventId: event.id,
             sourceEventSlug: event.url || undefined,
             description,
+            artistImageUrl,
             source: 'Meow Wolf'
           });
         }

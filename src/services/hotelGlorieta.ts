@@ -84,6 +84,8 @@ export class HotelGlorietaService {
           }
         }
         
+        const artistImageUrl = event.mainImage?.url || undefined;
+        
         concerts.push({
           artist: cleanedArtist,
           venue,
@@ -93,6 +95,7 @@ export class HotelGlorietaService {
           sourceEventId: event.id,
           sourceEventSlug: slug,
           description,
+          artistImageUrl,
           source: 'Hotel Glorieta'
         });
       }

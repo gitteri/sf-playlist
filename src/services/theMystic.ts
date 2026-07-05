@@ -68,6 +68,8 @@ export class TheMysticService {
           description = this.decodeHtmlEntities(description);
         }
         
+        const artistImageUrl = event.image?.url || undefined;
+        
         concerts.push({
           artist,
           venue,
@@ -77,6 +79,7 @@ export class TheMysticService {
           sourceEventId: event.id,
           sourceEventSlug: event.slug || undefined,
           description: description || undefined,
+          artistImageUrl,
           source: 'The Mystic'
         });
       }

@@ -90,6 +90,9 @@ export class ConcertService {
       for (const event of musicEvents) {
         const rawName = event._source.name;
         const cleanedName = this.cleanArtistName(rawName);
+        const artistImageUrl = event._source.multimedia && event._source.multimedia.length > 0
+          ? event._source.multimedia[0].image
+          : undefined;
         concerts.push({
           artist: cleanedName,
           venue: event._source.venue.name,
@@ -100,6 +103,7 @@ export class ConcertService {
           sourceEventId: event._source.id || undefined,
           sourceEventSlug: event._source.slug || undefined,
           description: event._source.description || undefined,
+          artistImageUrl,
           source: 'Santa Fe Reporter'
         });
       }
