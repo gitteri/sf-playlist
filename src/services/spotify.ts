@@ -8,93 +8,96 @@ import stringSimilarity from 'string-similarity';
 
 dotenv.config();
 
-class FuzzyMatcher {
-  private static readonly SIMILARITY_THRESHOLD = 0.85;
-  private static readonly WORD_MATCH_THRESHOLD = 0.85;
-  private static readonly MIN_WORDS_FOR_PARTIAL = 3; // Minimum words needed for partial matching
+export class FuzzyMatcher {
+  private static readonly WORD_SIMILARITY_THRESHOLD = 0.88;
 
   static isMatch(searchTerm: string, target: string): boolean {
-    // Normalize strings
-    const normalizedSearch = searchTerm.toLowerCase().trim();
-    const normalizedTarget = target.toLowerCase().trim();
+    const canonSearch = this.canonicalize(searchTerm);
+    const canonTarget = this.canonicalize(target);
 
-    // Exact match
-    if (normalizedSearch === normalizedTarget) {
+    if (!canonSearch || !canonTarget) {
+      return false;
+    }
+
+    // 1. Exact canonical match (handles case, diacritics, punctuation, & vs and)
+    if (canonSearch === canonTarget) {
       return true;
     }
 
-    // Split into words and remove common words
-    const searchWords = this.normalizeWords(normalizedSearch);
-    const targetWords = this.normalizeWords(normalizedTarget);
+    // 2. Exact match ignoring optional leading "the " (or minor spacing differences like "Wailin'Jennys")
+    const noTheSearch = this.stripLeadingThe(canonSearch);
+    const noTheTarget = this.stripLeadingThe(canonTarget);
+    if (
+      noTheSearch === noTheTarget ||
+      noTheSearch.replace(/\s+/g, '') === noTheTarget.replace(/\s+/g, '')
+    ) {
+      return true;
+    }
 
-    // If search term is longer than target, it's not a match
-    if (searchWords.length > targetWords.length) {
+    const searchWords = noTheSearch.split(' ').filter(Boolean);
+    const targetWords = noTheTarget.split(' ').filter(Boolean);
+
+    // 3. Must have the same number of words (prevents "Strings Attached" -> "No Strings Attached",
+    //    "Beethoven" -> "Beethoven's Wig", "MILOŠ" -> "Milo j", "The Good Enoughs" -> "The Good Enough Factory")
+    if (searchWords.length !== targetWords.length) {
       return false;
     }
 
-    // If search term is significantly shorter than target, require higher similarity
-    if (targetWords.length > searchWords.length * 2) {
+    // 4. For single-word names, require exact canonical match (already checked above)
+    //    Prevents "McQuinn" -> "MCQuinnT", "Slim" -> "Slime", etc.
+    if (searchWords.length === 1) {
       return false;
     }
 
-    // Check if search term is a subset of target
-    if (this.isSubset(searchWords, targetWords)) {
-      // For subset matches, require at least 3 words or high similarity
-      if (searchWords.length >= this.MIN_WORDS_FOR_PARTIAL) {
-        return true;
+    // 5. Order-preserving word-by-word match for multi-word names
+    //    Prevents reversed names like "Bryan Tyler" -> "Tyler Bryant" or "Where Heaven" -> "Heaven Is Where"
+    let fuzzyWordCount = 0;
+    for (let i = 0; i < searchWords.length; i++) {
+      const sw = searchWords[i];
+      const tw = targetWords[i];
+
+      if (sw === tw) {
+        continue;
       }
-      // For shorter subsets, require higher similarity
-      const similarity = stringSimilarity.compareTwoStrings(normalizedSearch, normalizedTarget);
-      return similarity >= 0.9;
-    }
 
-    // Overall string similarity using Dice's Coefficient
-    const similarity = stringSimilarity.compareTwoStrings(normalizedSearch, normalizedTarget);
-    if (similarity >= this.SIMILARITY_THRESHOLD) {
-      return true;
-    }
+      // Allow simple plural/singular difference on words of length >= 4 (e.g. "enchantment" vs "enchantments")
+      if (
+        Math.min(sw.length, tw.length) >= 4 &&
+        (sw + 's' === tw || tw + 's' === sw || sw + 'es' === tw || tw + 'es' === sw)
+      ) {
+        fuzzyWordCount++;
+        continue;
+      }
 
-    // Word-level matching with stricter requirements
-    const matchingWords = searchWords.filter(word => 
-      targetWords.some(targetWord => {
-        const wordSimilarity = stringSimilarity.compareTwoStrings(word, targetWord);
-        return wordSimilarity >= this.SIMILARITY_THRESHOLD;
-      })
-    );
-
-    // Require more matching words for shorter search terms
-    const requiredMatches = Math.max(
-      Math.ceil(searchWords.length * this.WORD_MATCH_THRESHOLD),
-      searchWords.length >= 3 ? 3 : searchWords.length
-    );
-
-    return matchingWords.length >= requiredMatches;
-  }
-
-  private static normalizeWords(text: string): string[] {
-    return text
-      .replace(/[&|and]/gi, '')
-      .replace(/\s+/g, ' ')
-      .split(' ')
-      .filter(word => word.length > 0);
-  }
-
-  private static isSubset(searchWords: string[], targetWords: string[]): boolean {
-    // Check if all search words appear in target in the same order
-    let targetIndex = 0;
-    for (const searchWord of searchWords) {
-      let found = false;
-      while (targetIndex < targetWords.length) {
-        if (stringSimilarity.compareTwoStrings(searchWord, targetWords[targetIndex]) >= 0.9) {
-          found = true;
-          targetIndex++;
-          break;
+      // Allow minor spelling variance only on longer words (len >= 5) with high Dice similarity
+      if (Math.min(sw.length, tw.length) >= 5) {
+        const sim = stringSimilarity.compareTwoStrings(sw, tw);
+        if (sim >= this.WORD_SIMILARITY_THRESHOLD) {
+          fuzzyWordCount++;
+          continue;
         }
-        targetIndex++;
       }
-      if (!found) return false;
+
+      return false;
     }
-    return true;
+
+    // Require at least one exact matching word and at most one minor spelling difference
+    return fuzzyWordCount <= 1 && fuzzyWordCount < searchWords.length;
+  }
+
+  private static canonicalize(text: string): string {
+    return text
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f]/g, '') // Strip diacritics (e.g. MILOŠ -> MILOS, Piñon -> Pinon)
+      .toLowerCase()
+      .replace(/&/g, ' and ')
+      .replace(/['’`]/g, '') // Collapse apostrophes so "Wailin'Jennys" and "Wailin' Jennys" align after spacing below
+      .replace(/[^a-z0-9]+/g, ' ')
+      .trim();
+  }
+
+  private static stripLeadingThe(text: string): string {
+    return text.replace(/^the\s+/, '').trim();
   }
 }
 

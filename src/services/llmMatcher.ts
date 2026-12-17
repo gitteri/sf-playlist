@@ -16,10 +16,13 @@ export interface GenreClassificationInput {
 }
 
 interface LlmCacheData {
+  extractVersion?: number;
   verify: Record<string, MatchResult>;
   extract: Record<string, string[]>;
   genres: Record<string, string[]>;
 }
+
+const CURRENT_EXTRACT_VERSION = 2;
 
 const VALID_GENRES = new Set([
   'Rock / Alternative',
@@ -173,9 +176,16 @@ Respond with a JSON object:
     const isAvailable = await this.initialize();
     if (!isAvailable || !this.model) return null;
 
-    const prompt = `You are a music booking assistant. Given the title of an event and its description, extract all the performing music artist/band names mentioned.
-Do NOT include the names of presenters, venues, hosts, sponsors, or non-performing individuals.
-Only extract the actual musical acts performing at the event.
+    const prompt = `You are a strict music booking assistant. Given the title of a local event and its description, extract ONLY the actual musical artist/band names who are physically performing live at this specific event.
+
+CRITICAL EXCLUSIONS — NEVER extract:
+1. Musical influences, styles, or famous artists whose music is covered, evoked, or played by a tribute band or DJ (e.g., if a bio says "evokes Ray Charles, Van Morrison, and James Taylor", or an event is "Bad Bunny Night" or "Tribute to Wayne Shorter", do NOT extract Ray Charles, Van Morrison, James Taylor, Bad Bunny, or Wayne Shorter!).
+2. Past collaborators, mentors, or resume credits (e.g., "has toured/recorded with Dianne Reeves, George Duke, Esperanza Spalding" — do NOT extract those past collaborators!).
+3. Subjects of films, art/photography exhibitions, or talks (e.g., a photography show about John Lennon / The Beatles is NOT a live concert by John Lennon or The Beatles!).
+4. Presenters, venues, hosts, sponsors, or generic labels like "live DJ" or "band".
+
+If only one real local performer is named (e.g. "Bob Maus"), return ONLY ["Bob Maus"].
+If this is a DJ theme night, cover/tribute night with no named live band, or a non-concert event (like an art/photo exhibit), return {"artists": []}.
 
 Event Title: ${eventName}
 Event Description: ${this.truncate(trimmedDesc, 600)}
@@ -473,16 +483,18 @@ ${JSON.stringify(batchPayload, null, 2)}`;
     try {
       if (fs.existsSync(this.cachePath)) {
         const parsed = JSON.parse(fs.readFileSync(this.cachePath, 'utf8'));
+        const extractUpToDate = parsed.extractVersion === CURRENT_EXTRACT_VERSION;
         return {
+          extractVersion: CURRENT_EXTRACT_VERSION,
           verify: parsed.verify && typeof parsed.verify === 'object' ? parsed.verify : {},
-          extract: parsed.extract && typeof parsed.extract === 'object' ? parsed.extract : {},
+          extract: extractUpToDate && parsed.extract && typeof parsed.extract === 'object' ? parsed.extract : {},
           genres: parsed.genres && typeof parsed.genres === 'object' ? parsed.genres : {}
         };
       }
     } catch (err: any) {
       console.warn('LLM Matcher: Could not read llm_cache.json, starting with fresh cache:', err.message);
     }
-    return { verify: {}, extract: {}, genres: {} };
+    return { extractVersion: CURRENT_EXTRACT_VERSION, verify: {}, extract: {}, genres: {} };
   }
 
   private saveCache(): void {

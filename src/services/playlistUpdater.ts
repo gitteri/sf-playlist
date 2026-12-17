@@ -630,22 +630,19 @@ export class PlaylistUpdater {
   }
 
   private isSmallVenue(venue: string): boolean {
-    const smallVenues = [
-      'hotel glorieta',
-      'rio chama',
-      'cowgirl',
-      'evangelo',
-      'la reina',
-      'la boca',
-      'teatro paraguas',
-      'el rey court',
-      'dragon room',
-      'social kitchen',
-      'terracotta',
-      'the mystic'
+    const majorTouringVenues = [
+      'lensic',
+      'santa fe opera',
+      'meow wolf',
+      'the bridge at santa fe brewing',
+      'santa fe brewing',
+      'buffalo thunder',
+      'santa fe plaza',
+      'santa fe railyard plaza',
+      'tumbleroot'
     ];
-    const venueLower = venue.toLowerCase();
-    return smallVenues.some(sv => venueLower.includes(sv));
+    const venueLower = (venue || '').toLowerCase();
+    return !majorTouringVenues.some(mv => venueLower.includes(mv));
   }
 
   /**
