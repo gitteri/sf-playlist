@@ -36,8 +36,11 @@ export class SongkickService {
       console.log('Fetching structured concert data from SongKick...');
       const response = await axios.get(this.santaFeUrl, {
         headers: {
-          'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-        }
+          'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.9'
+        },
+        timeout: 12000
       });
       const $ = cheerio.load(response.data);
       const concerts: Concert[] = [];
@@ -107,8 +110,9 @@ export class SongkickService {
       });
 
       return concerts;
-    } catch (error) {
-      console.error('Error fetching structured concerts from Songkick:', error);
+    } catch (error: any) {
+      const status = error?.response?.status ? ` (HTTP ${error.response.status})` : '';
+      console.error(`Error fetching structured concerts from Songkick${status}: ${error?.message || error}`);
       return [];
     }
   }

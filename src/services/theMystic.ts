@@ -13,8 +13,9 @@ export class TheMysticService {
       console.log('Fetching events from The Mystic...');
       const response = await axios.get(this.url, {
         headers: {
-          'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-        }
+          'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+        },
+        timeout: 20000
       });
       
       const events = response.data?.events;
@@ -86,8 +87,9 @@ export class TheMysticService {
       
       console.log(`Found ${concerts.length} music events from The Mystic`);
       return concerts;
-    } catch (error) {
-      console.error('Error fetching from The Mystic:', error);
+    } catch (error: any) {
+      const status = error?.response?.status ? ` (HTTP ${error.response.status})` : '';
+      console.error(`Error fetching from The Mystic${status}: ${error?.message || error}`);
       return [];
     }
   }

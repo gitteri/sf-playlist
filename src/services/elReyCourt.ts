@@ -16,8 +16,9 @@ export class ElReyCourtService {
       console.log('Fetching events from El Rey Court...');
       const response = await axios.get(this.mainUrl, {
         headers: {
-          'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-        }
+          'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+        },
+        timeout: 12000
       });
       
       const $ = cheerio.load(response.data);
@@ -33,7 +34,8 @@ export class ElReyCourtService {
         const base64Data = $(elem).attr('data-collections');
         if (base64Data) {
           try {
-            const jsonStr = Buffer.from(base64Data, 'base64').toString('utf8');
+            const jsonStr = Buffer.from(base64Data, 'base64').toString('utf8').trim();
+            if (!jsonStr.startsWith('{')) return;
             const parsed = JSON.parse(jsonStr);
             if (parsed.type === 'events') {
               queryParams = parsed;
@@ -92,8 +94,9 @@ export class ElReyCourtService {
       const apiResponse = await axios.post(apiUrl, payload, {
         headers: {
           'Content-Type': 'application/json',
-          'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-        }
+          'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+        },
+        timeout: 12000
       });
       
       const htmlFragment = apiResponse.data?.gridView1;
