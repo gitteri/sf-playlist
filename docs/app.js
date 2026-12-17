@@ -1154,9 +1154,10 @@ function openShowDetailsModal(show) {
         const url = show.ticketUrl || show.listingUrl || 'https://www.songkick.com';
         return `<a href="${url}" target="_blank" rel="noopener noreferrer" style="color: var(--primary-green); text-decoration: underline; font-weight: 600;">Songkick</a>`;
       } else if (source === 'Santa Fe Reporter') {
-        let url = 'https://calendar.sfreporter.com/calendars/all-events';
+        let url = 'https://sfreporter.com/calendar';
         if (show.sourceEventId) {
-          url = `https://calendar.sfreporter.com/calendars/all-events/${show.sourceEventId}`;
+          const slug = show.sourceEventSlug || '-';
+          url = `https://sfreporter.com/calendar#!/details/${slug}/${show.sourceEventId}`;
         }
         return `<a href="${url}" target="_blank" rel="noopener noreferrer" style="color: var(--primary-green); text-decoration: underline; font-weight: 600;">Santa Fe Reporter</a>`;
       }

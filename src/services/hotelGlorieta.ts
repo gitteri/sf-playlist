@@ -1,6 +1,7 @@
 import axios from 'axios';
 import * as cheerio from 'cheerio';
 import { Concert } from '../types/concert';
+import { mapWithConcurrency } from '../utils/concurrency';
 
 export class HotelGlorietaService {
   private url = 'https://www.hotelglorietasantafe.com/hotelglorietaevents';
@@ -33,29 +34,26 @@ export class HotelGlorietaService {
         return [];
       }
       
-      const concerts: Concert[] = [];
-      for (const event of events) {
+      const musicEvents = events.filter(event => {
         const title = event.title;
-        if (!title) continue;
-        
-        if (!this.isMusicEvent(title)) {
-          continue; // Skip film screenings, tastings, etc.
-        }
-        
-        const cleanedArtist = this.cleanArtistName(title);
-        if (!cleanedArtist) continue;
-        
+        if (!title || !this.isMusicEvent(title)) return false;
+        return Boolean(this.cleanArtistName(title));
+      });
+
+      const concerts = await mapWithConcurrency(musicEvents, 5, async (event): Promise<Concert> => {
+        const cleanedArtist = this.cleanArtistName(event.title);
+
         // Parse date
         const startDateStr = event.scheduling?.config?.startDate;
         const date = startDateStr ? new Date(startDateStr) : new Date();
-        
+
         // Venue
         const venue = event.location?.name || 'Hotel Glorieta';
-        
+
         // Slug/Urls
         const slug = event.slug;
         const listingUrl = slug ? `https://www.hotelglorietasantafe.com/event-details/${slug}` : this.url;
-        
+
         let description = event.description || undefined;
         if (slug) {
           try {
@@ -63,7 +61,8 @@ export class HotelGlorietaService {
             const detailResponse = await axios.get(detailUrl, {
               headers: {
                 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-              }
+              },
+              timeout: 10000
             });
             const $detail = cheerio.load(detailResponse.data);
             const detailWixScript = $detail('#wix-warmup-data').html();
@@ -83,10 +82,10 @@ export class HotelGlorietaService {
             console.error(`Error fetching detail page for ${slug}:`, err.message);
           }
         }
-        
+
         const artistImageUrl = event.mainImage?.url || undefined;
-        
-        concerts.push({
+
+        return {
           artist: cleanedArtist,
           venue,
           date,
@@ -97,8 +96,8 @@ export class HotelGlorietaService {
           description,
           artistImageUrl,
           source: 'Hotel Glorieta'
-        });
-      }
+        };
+      });
       
       console.log(`Found ${concerts.length} music events from Hotel Glorieta`);
       return concerts;

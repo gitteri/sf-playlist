@@ -104,6 +104,11 @@ export class SpotifyService {
   private retryDelay = 1000; // 1 second base delay
   private maxRetries = 3;
   private tokenPath = path.join(process.cwd(), '.spotify-token.json');
+  private topTracksCache = new Map<string, { id: string; name: string }[]>();
+  private artistSearchCache = new Map<
+    string,
+    { id: string; name: string; popularity: number; imageUrl?: string; genres?: string[] } | null
+  >();
 
   constructor(playlistId: string) {
     this.spotifyApi = new SpotifyWebApi({
@@ -277,8 +282,13 @@ export class SpotifyService {
    * @returns Artist ID if found, null otherwise
    */
   async searchArtist(artistName: string): Promise<{ id: string, name: string, popularity: number, imageUrl?: string, genres?: string[] } | null> {
+    const cacheKey = artistName.toLowerCase().trim();
+    if (this.artistSearchCache.has(cacheKey)) {
+      return this.artistSearchCache.get(cacheKey)!;
+    }
+
     try {
-      return await this.withRetry(async () => {
+      const result = await this.withRetry(async () => {
         const response = await this.spotifyApi.searchArtists(artistName, { limit: 10 });
         
         if (response.body.artists && response.body.artists.items.length > 0) {
@@ -316,6 +326,8 @@ export class SpotifyService {
         
         return null;
       });
+      this.artistSearchCache.set(cacheKey, result);
+      return result;
     } catch (error) {
       console.error(`Error searching for artist ${artistName}:`, error);
       return null;
@@ -347,25 +359,36 @@ export class SpotifyService {
   }
 
   /**
+   * Get top tracks (ID and name) for an artist in a single cached API call
+   */
+  async getArtistTopTracksDetails(artistId: string, limit: number = 3): Promise<{ id: string; name: string }[]> {
+    const cached = this.topTracksCache.get(artistId);
+    if (cached) {
+      return cached.slice(0, limit);
+    }
+
+    try {
+      const tracks = await this.withRetry(async () => {
+        const response = await this.spotifyApi.getArtistTopTracks(artistId, 'US');
+        return response.body.tracks.map(track => ({ id: track.id, name: track.name }));
+      });
+      this.topTracksCache.set(artistId, tracks);
+      return tracks.slice(0, limit);
+    } catch (error) {
+      console.error(`Error getting top tracks for artist ${artistId}:`, error);
+      return [];
+    }
+  }
+
+  /**
    * Get top tracks for an artist
    * @param artistId Spotify artist ID
    * @param limit Number of tracks to return
    * @returns Array of track IDs
    */
   async getArtistTopTracks(artistId: string, limit: number = 3): Promise<string[]> {
-    try {
-      return await this.withRetry(async () => {
-        // Using US market as default, can be parameterized later
-        const response = await this.spotifyApi.getArtistTopTracks(artistId, 'US');
-        
-        return response.body.tracks
-          .slice(0, limit)
-          .map(track => track.id);
-      });
-    } catch (error) {
-      console.error(`Error getting top tracks for artist ${artistId}:`, error);
-      return [];
-    }
+    const tracks = await this.getArtistTopTracksDetails(artistId, limit);
+    return tracks.map(t => t.id);
   }
 
   /**
@@ -375,17 +398,8 @@ export class SpotifyService {
    * @returns Array of track names
    */
   async getArtistTopTrackNames(artistId: string, limit: number = 3): Promise<string[]> {
-    try {
-      return await this.withRetry(async () => {
-        const response = await this.spotifyApi.getArtistTopTracks(artistId, 'US');
-        return response.body.tracks
-          .slice(0, limit)
-          .map(track => track.name);
-      });
-    } catch (error) {
-      console.error(`Error getting top track names for artist ${artistId}:`, error);
-      return [];
-    }
+    const tracks = await this.getArtistTopTracksDetails(artistId, limit);
+    return tracks.map(t => t.name);
   }
 
   /**

@@ -2,7 +2,7 @@ import axios from 'axios';
 import * as cheerio from 'cheerio';
 import * as fs from 'fs';
 import * as path from 'path';
-import { EventResponse } from './types/event';
+import { ConcertService } from './services/concert';
 
 // --- Copied Cleaning Logic to make the script self-contained ---
 
@@ -115,30 +115,12 @@ function cleanUpdaterName(artist: string): string {
 // --- Fetching Logic ---
 
 async function fetchSFRRaw(): Promise<{ raw: string; cleaned: string }[]> {
-  const url = 'https://calendar.sfreporter.com/santa-fe-reporter/search.json';
   try {
-    const firstPageResponse = await axios.get<EventResponse>(`${url}?page=1&ongoing=true`);
-    const totalPages = firstPageResponse.data.pages;
-    const events = [...firstPageResponse.data.events];
+    const concertService = new ConcertService();
+    const events = await concertService.fetchAllMusicEventRecords();
 
-    if (totalPages > 1) {
-      for (let page = 2; page <= totalPages; page++) {
-        try {
-          const res = await axios.get<EventResponse>(`${url}?page=${page}&ongoing=true`);
-          events.push(...res.data.events);
-        } catch (err: any) {
-          console.error(`Error fetching SFR page ${page}:`, err.message);
-        }
-      }
-    }
-
-    // Filter for Music events
-    const musicEvents = events.filter(event => 
-      event._source.categories.some(category => category.name === "Music")
-    );
-
-    return musicEvents.map(event => {
-      const raw = event._source.name;
+    return events.map(event => {
+      const raw = event.Name || '';
       const stage1 = cleanSFRName(raw);
       const stage2 = cleanUpdaterName(stage1);
       return { raw, cleaned: stage2 };

@@ -138,7 +138,7 @@ The application is built to work with Node.js CommonJS modules. If you encounter
 ## API Sources
 
 The application uses the following data sources:
-- Santa Fe Reporter Event Calendar API: `https://calendar.sfreporter.com/santa-fe-reporter/search.json?page=1&ongoing=true`
+- Santa Fe Reporter Event Calendar API (CitySpark): `POST https://portal.cityspark.com/api/events/GetEvents/SFReporter`
 - JamBase Concert API: `https://www.jambase.com/wp-admin/admin-ajax.php?action=jb_get_concerts_finder_results`
 - SongKick Concert Listings: `https://www.songkick.com/metro-areas/90736-us-santa-fe` (web scraping)
 - Spotify Web API

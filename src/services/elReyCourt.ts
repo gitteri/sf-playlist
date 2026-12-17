@@ -2,6 +2,7 @@ import axios from 'axios';
 import * as cheerio from 'cheerio';
 import * as crypto from 'crypto';
 import { Concert } from '../types/concert';
+import { mapWithConcurrency } from '../utils/concurrency';
 
 export class ElReyCourtService {
   private mainUrl = 'https://elreycourt.com/live-music-events';
@@ -105,49 +106,41 @@ export class ElReyCourtService {
       const items = $frag('.eventColl-item');
       console.log(`Found ${items.length} raw events in El Rey Court API response`);
       
-      const concerts: Concert[] = [];
       const currentYear = new Date().getFullYear();
       const currentMonth = new Date().getMonth(); // 0-11
-      
+
+      const parsedItems: { artist: string; date: Date; path: string; listingUrl: string }[] = [];
       for (const item of items.toArray()) {
         const $item = $frag(item);
         const title = $item.find('.eventColl-eventInfo').text().trim();
-        if (!title) continue;
-        
-        if (!this.isMusicEvent(title)) {
-          continue; // Filter out yoga, book club, bingo, tastings, etc.
-        }
-        
+        if (!title || !this.isMusicEvent(title)) continue;
+
         const artist = this.cleanArtistName(title);
         if (!artist) continue;
-        
-        // Parse month and day
+
         const monthText = $item.find('.eventColl-month').text().trim();
         const dateText = $item.find('.eventColl-date').text().trim();
-        
         if (!monthText || !dateText) continue;
-        
+
         const day = parseInt(dateText, 10);
         const monthIndex = this.getMonthIndex(monthText);
         if (monthIndex === -1 || isNaN(day)) continue;
-        
-        // Infer year (if the event month-day is in the past relative to today, it's next year)
+
         let year = currentYear;
         if (monthIndex < currentMonth || (monthIndex === currentMonth && day < new Date().getDate() - 1)) {
           year = currentYear + 1;
         }
-        
-        // Default to 7 PM America/Denver time
+
         const date = new Date(year, monthIndex, day, 19, 0, 0);
-        
-        // Permalink / listing URL
-        const path = $item.find('.eventColl-eventInfo a').attr('href') || '';
-        const listingUrl = path ? `https://elreycourt.com${path}` : this.mainUrl;
-        
-        // Fetch detailed description from detail page
+        const eventPath = $item.find('.eventColl-eventInfo a').attr('href') || '';
+        const listingUrl = eventPath ? `https://elreycourt.com${eventPath}` : this.mainUrl;
+        parsedItems.push({ artist, date, path: eventPath, listingUrl });
+      }
+
+      const concerts = await mapWithConcurrency(parsedItems, 5, async ({ artist, date, path: eventPath, listingUrl }): Promise<Concert> => {
         let description: string | undefined = undefined;
         let artistImageUrl: string | undefined = undefined;
-        if (path) {
+        if (eventPath) {
           try {
             const detailResponse = await axios.get(listingUrl, {
               headers: {
@@ -168,23 +161,23 @@ export class ElReyCourtService {
               artistImageUrl = imageUrl;
             }
           } catch (err: any) {
-            console.error(`Error fetching detail page for El Rey Court event ${path}:`, err.message);
+            console.error(`Error fetching detail page for El Rey Court event ${eventPath}:`, err.message);
           }
         }
-        
-        concerts.push({
+
+        return {
           artist,
           venue: 'El Rey Court',
           date,
           ticketUrl: listingUrl,
           listingUrl,
-          sourceEventId: path.replace(/^\/event\//, ''),
-          sourceEventSlug: path.replace(/^\/event\//, ''),
+          sourceEventId: eventPath.replace(/^\/event\//, ''),
+          sourceEventSlug: eventPath.replace(/^\/event\//, ''),
           description,
           artistImageUrl,
           source: 'El Rey Court'
-        });
-      }
+        };
+      });
       
       console.log(`Found ${concerts.length} music events from El Rey Court`);
       return concerts;

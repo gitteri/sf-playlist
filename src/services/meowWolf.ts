@@ -1,6 +1,7 @@
 import axios from 'axios';
 import * as cheerio from 'cheerio';
 import { Concert } from '../types/concert';
+import { mapWithConcurrency } from '../utils/concurrency';
 
 export class MeowWolfService {
   private url = 'https://tickets.meowwolf.com/events/santa-fe';
@@ -33,20 +34,16 @@ export class MeowWolfService {
         return [];
       }
       
-      const concerts: Concert[] = [];
-      const musicEvents = events.filter(event => event.category === 'Music');
-      
-      for (const event of musicEvents) {
+      const musicEvents = events.filter(event => event.category === 'Music' && Boolean(event.title));
+
+      const concertGroups = await mapWithConcurrency(musicEvents, 5, async (event): Promise<Concert[]> => {
         const title = event.title;
-        if (!title) continue;
-        
-        // Extract headliner and support acts
         const artistsList: string[] = [];
         const cleanedHeadliner = this.cleanArtistName(title);
         if (cleanedHeadliner) {
           artistsList.push(cleanedHeadliner);
         }
-        
+
         if (event.text?.supportingActs) {
           const supports = event.text.supportingActs.split(',');
           for (const support of supports) {
@@ -56,15 +53,15 @@ export class MeowWolfService {
             }
           }
         }
-        
+
         // Get event date
         const date = event.startDateTime ? new Date(event.startDateTime) : new Date();
-        
+
         // Get listing/ticket URL
-        const eventUrl = event.url 
+        const eventUrl = event.url
           ? `https://tickets.meowwolf.com/events/santa-fe/${event.url}`
           : this.url;
-        
+
         let description = event.text?.ariaLabel || undefined;
         if (event.url) {
           try {
@@ -92,25 +89,24 @@ export class MeowWolfService {
             console.error(`Error fetching Meow Wolf detail page for ${event.url}:`, err.message);
           }
         }
-        
+
         const artistImageUrl = event.image || undefined;
-        
-        // Add a Concert entry for each artist in this show
-        for (const artist of artistsList) {
-          concerts.push({
-            artist,
-            venue: 'Meow Wolf',
-            date,
-            ticketUrl: eventUrl,
-            listingUrl: eventUrl,
-            sourceEventId: event.id,
-            sourceEventSlug: event.url || undefined,
-            description,
-            artistImageUrl,
-            source: 'Meow Wolf'
-          });
-        }
-      }
+
+        return artistsList.map(artist => ({
+          artist,
+          venue: 'Meow Wolf',
+          date,
+          ticketUrl: eventUrl,
+          listingUrl: eventUrl,
+          sourceEventId: event.id,
+          sourceEventSlug: event.url || undefined,
+          description,
+          artistImageUrl,
+          source: 'Meow Wolf'
+        }));
+      });
+
+      const concerts = concertGroups.flat();
       
       console.log(`Found ${concerts.length} music artist entries from Meow Wolf`);
       return concerts;

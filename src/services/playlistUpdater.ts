@@ -7,7 +7,7 @@ import { MeowWolfService } from './meowWolf';
 import { ElReyCourtService } from './elReyCourt';
 import { TheMysticService } from './theMystic';
 import { Lensic360Service } from './lensic360';
-import { LlmMatcher } from './llmMatcher';
+import { LlmMatcher, GenreClassificationInput } from './llmMatcher';
 import { Concert } from '../types/concert';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -50,27 +50,25 @@ export class PlaylistUpdater {
   async updatePlaylist(): Promise<void> {
     try {
       const mappings = this.loadArtistMappings();
-      // Fetch structured concerts from all sources
-      console.log('Fetching upcoming music events from Santa Fe Reporter...');
-      const sfReporterConcerts = await this.concertService.fetchAllConcerts();
-      
-      console.log('Fetching upcoming concert events from SongKick...');
-      const songkickConcerts = await this.songkickService.fetchConcerts();
-      
-      console.log('Fetching upcoming events from Hotel Glorieta...');
-      const hotelGlorietaConcerts = await this.hotelGlorietaService.fetchConcerts();
-      
-      console.log('Fetching upcoming events from Meow Wolf...');
-      const meowWolfConcerts = await this.meowWolfService.fetchConcerts();
-      
-      console.log('Fetching upcoming events from El Rey Court...');
-      const elReyCourtConcerts = await this.elReyCourtService.fetchConcerts();
-      
-      console.log('Fetching upcoming events from The Mystic...');
-      const theMysticConcerts = await this.theMysticService.fetchConcerts();
-      
-      console.log('Fetching upcoming events from Lensic 360...');
-      const lensic360Concerts = await this.lensic360Service.fetchConcerts();
+      // Fetch structured concerts from all sources in parallel
+      console.log('Fetching upcoming music events from all sources in parallel...');
+      const [
+        sfReporterConcerts,
+        songkickConcerts,
+        hotelGlorietaConcerts,
+        meowWolfConcerts,
+        elReyCourtConcerts,
+        theMysticConcerts,
+        lensic360Concerts
+      ] = await Promise.all([
+        this.concertService.fetchAllConcerts(),
+        this.songkickService.fetchConcerts(),
+        this.hotelGlorietaService.fetchConcerts(),
+        this.meowWolfService.fetchConcerts(),
+        this.elReyCourtService.fetchConcerts(),
+        this.theMysticService.fetchConcerts(),
+        this.lensic360Service.fetchConcerts()
+      ]);
       
       // Combine all concerts
       const allConcerts = [
@@ -138,7 +136,7 @@ export class PlaylistUpdater {
               artistResult = await this.spotifyService.searchArtist(cleanedArtist);
             }
           }
-          if (artistResult) {
+          if (artistResult && this.isSmallVenue(venue)) {
             const description = associateConcert?.description || '';
             const topTrackNames = await this.spotifyService.getArtistTopTrackNames(artistResult.id, 3);
             const isValid = await this.validateSpotifyMatch(
@@ -235,7 +233,7 @@ export class PlaylistUpdater {
               
               if (!subMapping) {
                 subArtistResult = await this.spotifyService.searchArtist(subCleaned);
-                if (subArtistResult) {
+                if (subArtistResult && this.isSmallVenue(venue)) {
                   const description = associateConcert?.description || '';
                   const topTrackNames = await this.spotifyService.getArtistTopTrackNames(subArtistResult.id, 3);
                   const isValid = await this.validateSpotifyMatch(
@@ -335,33 +333,46 @@ export class PlaylistUpdater {
         });
       }
 
-      // Classify missing genres using LLM (with caching to avoid redundant calls for repeating artists)
-      console.log('Classifying missing genres using LLM...');
-      let classifiedCount = 0;
-      const genreCache = new Map<string, string[]>();
-      
+      // Classify missing genres using batched LLM calls (with persistent disk cache)
+      console.log('Classifying missing genres using batched LLM calls...');
+      const uniqueToClassify = new Map<string, GenreClassificationInput>();
+
       for (const concert of validConcerts) {
         if (!concert.genres || concert.genres.length === 0) {
-          const artistName = concert.artist;
+          const artistName = concert.artist.trim();
           const description = (concert.description || '').trim();
           if (description.length > 15) {
-            const cacheKey = `${artistName}::${description}`;
-            if (genreCache.has(cacheKey)) {
-              concert.genres = genreCache.get(cacheKey)!;
-              continue;
-            }
-            
-            const classified = await this.llmMatcher.classifyGenre(artistName, description, concert.venue);
-            if (classified && classified.length > 0) {
-              console.log(`  - Classified genres for "${artistName}": ${classified.join(', ')}`);
-              concert.genres = classified;
-              genreCache.set(cacheKey, classified);
-              classifiedCount++;
+            const cacheKey = artistName.toLowerCase();
+            const existing = uniqueToClassify.get(cacheKey);
+            // Keep the richest description for each unique artist
+            if (!existing || description.length > existing.description.length) {
+              uniqueToClassify.set(cacheKey, {
+                key: cacheKey,
+                artistName,
+                venue: concert.venue,
+                description
+              });
             }
           }
         }
       }
-      console.log(`Successfully classified genres for ${classifiedCount} unique concerts using the LLM.`);
+
+      const genreMap = await this.llmMatcher.classifyGenresBatch([...uniqueToClassify.values()]);
+      let classifiedCount = 0;
+
+      for (const concert of validConcerts) {
+        if (!concert.genres || concert.genres.length === 0) {
+          const cacheKey = concert.artist.trim().toLowerCase();
+          const classified = genreMap.get(cacheKey);
+          if (classified && classified.length > 0) {
+            concert.genres = classified;
+            classifiedCount++;
+          }
+        }
+      }
+      console.log(
+        `Successfully applied genres to ${classifiedCount} concerts (${genreMap.size}/${uniqueToClassify.size} unique artists resolved).`
+      );
 
       // Write to JSON for the website (now including all resolved Spotify track IDs)
       console.log(`Writing ${validConcerts.length} concerts to docs/concerts.json...`);
@@ -371,13 +382,14 @@ export class PlaylistUpdater {
       console.log('Clearing existing playlist...');
       await this.spotifyService.clearPlaylist();
       
-      // Add all tracks to playlist
-      if (trackIds.length > 0) {
-        console.log(`Adding ${trackIds.length} tracks to playlist...`);
-        const success = await this.spotifyService.addTracksToPlaylist(trackIds);
+      // Add all unique tracks to playlist
+      const uniqueTrackIds = [...new Set(trackIds)];
+      if (uniqueTrackIds.length > 0) {
+        console.log(`Adding ${uniqueTrackIds.length} unique tracks to playlist...`);
+        const success = await this.spotifyService.addTracksToPlaylist(uniqueTrackIds);
         
         if (success) {
-          console.log(`Successfully updated playlist with ${addedTracks} tracks from ${addedArtists} artists`);
+          console.log(`Successfully updated playlist with ${uniqueTrackIds.length} tracks from ${addedArtists} artists`);
           console.log('Unknown artists:', `${unknownArtists.join('\n')}`);
         } else {
           console.error('Failed to update playlist');
@@ -617,20 +629,7 @@ export class PlaylistUpdater {
     return null;
   }
 
-  /**
-   * Validate a Spotify search match using popularity and venue heuristics to catch mismatches.
-   * If a local LLM is available, it is queried to confirm the match.
-   * @returns Whether the match is considered valid
-   */
-  private async validateSpotifyMatch(
-    artistName: string,
-    matchedArtistName: string,
-    popularity: number,
-    venue: string,
-    description: string,
-    genres: string[],
-    topTrackNames: string[]
-  ): Promise<boolean> {
+  private isSmallVenue(venue: string): boolean {
     const smallVenues = [
       'hotel glorieta',
       'rio chama',
@@ -646,9 +645,24 @@ export class PlaylistUpdater {
       'the mystic'
     ];
     const venueLower = venue.toLowerCase();
-    const isSmallVenue = smallVenues.some(sv => venueLower.includes(sv));
-    
-    if (!isSmallVenue) return true;
+    return smallVenues.some(sv => venueLower.includes(sv));
+  }
+
+  /**
+   * Validate a Spotify search match using popularity and venue heuristics to catch mismatches.
+   * If a local LLM is available, it is queried to confirm the match.
+   * @returns Whether the match is considered valid
+   */
+  private async validateSpotifyMatch(
+    artistName: string,
+    matchedArtistName: string,
+    popularity: number,
+    venue: string,
+    description: string,
+    genres: string[],
+    topTrackNames: string[]
+  ): Promise<boolean> {
+    if (!this.isSmallVenue(venue)) return true;
     
     const llmMatch = await this.llmMatcher.verifyMatch({
       artistName,
