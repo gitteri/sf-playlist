@@ -1,0 +1,84 @@
+name: Weekly Concert & Playlist Refresh
+
+on:
+  schedule:
+    # Every Sunday at 15:00 UTC (8:00 AM MST / 9:00 AM MDT)
+    - cron: '0 15 * * 0'
+  workflow_dispatch:
+    inputs:
+      clear_llm_cache:
+        description: 'Ignore cached LLM classifications/verifications for this run (useful to measure full cold-start cost)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: weekly-refresh
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build TypeScript
+        run: npm run build
+
+      - name: Restore & save LLM cache
+        if: ${{ !inputs.clear_llm_cache }}
+        uses: actions/cache@v4
+        with:
+          path: llm_cache.json
+          key: llm-cache-v2-${{ github.run_id }}
+          restore-keys: |
+            llm-cache-v2-
+
+      - name: Run concert & Spotify playlist refresh
+        env:
+          CI: 'true'
+          SPOTIFY_CLIENT_ID: ${{ secrets.SPOTIFY_CLIENT_ID }}
+          SPOTIFY_CLIENT_SECRET: ${{ secrets.SPOTIFY_CLIENT_SECRET }}
+          SPOTIFY_REDIRECT_URI: http://127.0.0.1:8080
+          SPOTIFY_REFRESH_TOKEN: ${{ secrets.SPOTIFY_REFRESH_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-2.5-flash-lite' }}
+        run: node dist/index.js
+
+      - name: Verify docs/concerts.json is valid and non-empty
+        run: |
+          node -e '
+            const fs = require("fs");
+            const data = JSON.parse(fs.readFileSync("docs/concerts.json", "utf8"));
+            if (!Array.isArray(data) || data.length === 0) {
+              throw new Error("docs/concerts.json is empty or invalid");
+            }
+            console.log(`Verified docs/concerts.json contains ${data.length} concerts.`);
+          '
+
+      - name: Commit and push updated concerts.json
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/concerts.json
+          if git diff --cached --quiet; then
+            echo "No changes to docs/concerts.json; skipping commit."
+          else
+            git commit -m "chore: weekly concert listings refresh ($(date -u +'%Y-%m-%d'))"
+            git push origin HEAD:main
+          fi

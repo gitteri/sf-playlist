@@ -373,6 +373,7 @@ export class PlaylistUpdater {
       console.log(
         `Successfully applied genres to ${classifiedCount} concerts (${genreMap.size}/${uniqueToClassify.size} unique artists resolved).`
       );
+      this.llmMatcher.logUsageSummary();
 
       // Write to JSON for the website (now including all resolved Spotify track IDs)
       console.log(`Writing ${validConcerts.length} concerts to docs/concerts.json...`);

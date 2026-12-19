@@ -5,7 +5,7 @@ import { PlaylistUpdater } from './services/playlistUpdater';
 dotenv.config();
 
 // Specified playlist ID
-const PLAYLIST_ID = '7IhapNTY8GMvqflSaVyQfP';
+const PLAYLIST_ID = process.env.SPOTIFY_PLAYLIST_ID || '7IhapNTY8GMvqflSaVyQfP';
 
 async function main() {
   console.log('Santa Fe Concert Playlist Updater');
@@ -26,6 +26,7 @@ async function main() {
     console.log('Playlist update complete!');
   } catch (error) {
     console.error('Error:', error);
+    throw error;
   }
 }
 

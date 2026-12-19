@@ -22,7 +22,12 @@ interface LlmCacheData {
   genres: Record<string, string[]>;
 }
 
-const CURRENT_EXTRACT_VERSION = 2;
+interface LlmUsageStats {
+  calls: number;
+  cacheHits: number;
+  promptTokens: number;
+  outputTokens: number;
+}
 
 const VALID_GENRES = new Set([
   'Rock / Alternative',
@@ -36,31 +41,72 @@ const VALID_GENRES = new Set([
   'Other'
 ]);
 
+const CURRENT_EXTRACT_VERSION = 2;
 const MAX_CONSECUTIVE_TIMEOUTS = 5;
 const DEFAULT_GENRE_BATCH_SIZE = 15;
 
+const GEMINI_FALLBACK_MODELS = [
+  'gemini-2.5-flash-lite',
+  'gemini-2.5-flash',
+  'gemini-3.5-flash-lite'
+];
+
+// Standard paid-tier pricing per 1M tokens (USD) for cost estimation
+const GEMINI_PRICING_PER_1M: Record<string, { input: number; output: number }> = {
+  'gemini-2.5-flash-lite': { input: 0.10, output: 0.40 },
+  'gemini-2.5-flash': { input: 0.30, output: 2.50 },
+  'gemini-3.5-flash-lite': { input: 0.30, output: 2.50 },
+  'gemini-3.8-flash': { input: 0.75, output: 3.75 }
+};
+
 export class LlmMatcher {
-  private url = 'http://localhost:11434/api/generate';
+  private ollamaUrl = 'http://localhost:11434/api/generate';
+  private provider: 'gemini' | 'ollama' | null = null;
+  private geminiApiKey: string | null = null;
   private model: string | null = null;
-  private checkedOllama = false;
-  private supportsThinkParam = true;
-  private consecutiveTimeouts = 0;
+  private initialized = false;
+  private supportsOllamaThinkParam = true;
+  private supportsGeminiThinkingConfig = true;
+  private consecutiveErrors = 0;
   private disabledDueToErrors = false;
   private cachePath = path.join(process.cwd(), 'llm_cache.json');
   private cache: LlmCacheData;
+  private usage: LlmUsageStats = {
+    calls: 0,
+    cacheHits: 0,
+    promptTokens: 0,
+    outputTokens: 0
+  };
 
   constructor() {
     this.cache = this.loadCache();
   }
 
   /**
-   * Initialize and detect local Ollama service and models
+   * Initialize LLM backend: prefers Google AI Studio (Gemini) when GEMINI_API_KEY is set
+   * (unless LLM_PROVIDER=ollama), otherwise detects local Ollama.
    */
   async initialize(): Promise<boolean> {
     if (this.disabledDueToErrors) return false;
-    if (this.checkedOllama) return this.model !== null;
-    this.checkedOllama = true;
+    if (this.initialized) return this.model !== null && this.provider !== null;
+    this.initialized = true;
 
+    const providerPref = (process.env.LLM_PROVIDER || 'auto').toLowerCase().trim();
+    const geminiKey = process.env.GEMINI_API_KEY?.trim() || '';
+
+    if (providerPref === 'gemini' || (providerPref === 'auto' && geminiKey.length > 0)) {
+      if (!geminiKey) {
+        console.warn('LLM Matcher: LLM_PROVIDER=gemini set, but GEMINI_API_KEY is missing.');
+        return false;
+      }
+      this.provider = 'gemini';
+      this.geminiApiKey = geminiKey;
+      this.model = process.env.GEMINI_MODEL?.trim() || GEMINI_FALLBACK_MODELS[0];
+      console.log(`LLM Matcher: Using Google AI Studio model "${this.model}" for verification & categorization.`);
+      return true;
+    }
+
+    // Fallback to local Ollama
     try {
       const response = await axios.get('http://localhost:11434/api/tags', { timeout: 1500 });
       const models = response.data?.models || [];
@@ -70,27 +116,53 @@ export class LlmMatcher {
       for (const pref of preferred) {
         const found = names.find((n: string) => n === pref || n.startsWith(pref));
         if (found) {
+          this.provider = 'ollama';
           this.model = found;
-          console.log(`LLM Matcher: Using local model "${this.model}" for verification & categorization.`);
+          console.log(`LLM Matcher: Using local Ollama model "${this.model}" for verification & categorization.`);
           return true;
         }
       }
 
       if (names.length > 0) {
+        this.provider = 'ollama';
         this.model = names[0];
-        console.log(`LLM Matcher: Using local model "${this.model}" for verification & categorization.`);
+        console.log(`LLM Matcher: Using local Ollama model "${this.model}" for verification & categorization.`);
         return true;
       }
     } catch {
-      // Ollama not running
-      console.log('LLM Matcher: Local Ollama service not found or not running. Falling back to heuristic warnings.');
+      console.log('LLM Matcher: No GEMINI_API_KEY set and local Ollama not running. Falling back to heuristic warnings.');
     }
 
     return false;
   }
 
   /**
-   * Verify if a Spotify artist match is correct using the local LLM (with persistent caching)
+   * Print a clear summary of LLM calls, cache hits, token usage, and estimated USD cost.
+   */
+  logUsageSummary(): void {
+    const providerLabel = this.provider === 'gemini' ? `Google AI Studio (${this.model})` : this.provider === 'ollama' ? `Local Ollama (${this.model})` : 'None';
+    const totalTokens = this.usage.promptTokens + this.usage.outputTokens;
+    let costLine = '$0.00 (local)';
+
+    if (this.provider === 'gemini' && this.model) {
+      const pricing = GEMINI_PRICING_PER_1M[this.model] || { input: 0.30, output: 2.50 };
+      const inputCost = (this.usage.promptTokens / 1_000_000) * pricing.input;
+      const outputCost = (this.usage.outputTokens / 1_000_000) * pricing.output;
+      const totalCost = inputCost + outputCost;
+      costLine = `~$${totalCost.toFixed(5)} paid-tier equiv (in: $${pricing.input}/1M, out: $${pricing.output}/1M; $0 on AI Studio free tier)`;
+    }
+
+    console.log(
+      `\nLLM Usage Summary:\n` +
+      `  Provider:    ${providerLabel}\n` +
+      `  API Calls:   ${this.usage.calls} (${this.usage.cacheHits} served from llm_cache.json)\n` +
+      `  Tokens:      ${totalTokens.toLocaleString()} total (${this.usage.promptTokens.toLocaleString()} prompt + ${this.usage.outputTokens.toLocaleString()} output)\n` +
+      `  Est. Cost:   ${costLine}\n`
+    );
+  }
+
+  /**
+   * Verify if a Spotify artist match is correct using the LLM (with persistent caching)
    */
   async verifyMatch(params: {
     artistName: string;
@@ -103,6 +175,7 @@ export class LlmMatcher {
   }): Promise<MatchResult | null> {
     const cacheKey = `${params.artistName.toLowerCase().trim()}::${params.venue.toLowerCase().trim()}::${params.spotifyArtistName.toLowerCase().trim()}::${params.spotifyPopularity}`;
     if (this.cache.verify[cacheKey]) {
+      this.usage.cacheHits++;
       return this.cache.verify[cacheKey];
     }
 
@@ -170,6 +243,7 @@ Respond with a JSON object:
     const descHash = crypto.createHash('sha1').update(trimmedDesc).digest('hex').slice(0, 12);
     const cacheKey = `${eventName.toLowerCase().trim()}::${descHash}`;
     if (cacheKey in this.cache.extract) {
+      this.usage.cacheHits++;
       return this.cache.extract[cacheKey];
     }
 
@@ -220,6 +294,7 @@ Provide ONLY the JSON response.`;
   async classifyGenre(artistName: string, description: string, venue: string): Promise<string[] | null> {
     const cacheKey = artistName.toLowerCase().trim();
     if (this.cache.genres[cacheKey]) {
+      this.usage.cacheHits++;
       return this.cache.genres[cacheKey];
     }
 
@@ -270,7 +345,7 @@ Provide ONLY the JSON response.`;
   }
 
   /**
-   * Classify genres for many artists in batched Ollama calls, using persistent disk cache first.
+   * Classify genres for many artists in batched LLM calls, using persistent disk cache first.
    * Returns a map from input.key -> genres[].
    */
   async classifyGenresBatch(
@@ -283,6 +358,7 @@ Provide ONLY the JSON response.`;
     for (const item of items) {
       const cached = this.cache.genres[item.key];
       if (cached && cached.length > 0) {
+        this.usage.cacheHits++;
         results.set(item.key, cached);
       } else {
         uncached.push(item);
@@ -370,7 +446,6 @@ ${JSON.stringify(batchPayload, null, 2)}`;
 
       console.log(`  - Batch ${batchNum}/${totalBatches}: classified ${batchResolved}/${batch.length} artists`);
 
-      // Fallback individually for any missed items in the batch if Ollama is still healthy
       if (batchResolved === 0 && !this.disabledDueToErrors) {
         for (const item of batch) {
           if (this.disabledDueToErrors) break;
@@ -391,7 +466,113 @@ ${JSON.stringify(batchPayload, null, 2)}`;
     prompt: string,
     opts: { timeout: number; numPredict: number; label: string }
   ): Promise<any | null> {
-    if (this.disabledDueToErrors || !this.model) return null;
+    if (this.disabledDueToErrors || !this.model || !this.provider) return null;
+
+    if (this.provider === 'gemini') {
+      return this.generateJsonGemini(prompt, opts);
+    }
+    return this.generateJsonOllama(prompt, opts);
+  }
+
+  private async generateJsonGemini(
+    prompt: string,
+    opts: { timeout: number; numPredict: number; label: string }
+  ): Promise<any | null> {
+    if (!this.geminiApiKey || !this.model) return null;
+
+    const maxAttempts = 4;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(this.model)}:generateContent`;
+      const generationConfig: Record<string, any> = {
+        temperature: 0,
+        maxOutputTokens: opts.numPredict,
+        responseMimeType: 'application/json'
+      };
+      if (this.supportsGeminiThinkingConfig) {
+        generationConfig.thinkingConfig = { thinkingBudget: 0 };
+      }
+
+      try {
+        const response = await axios.post(
+          endpoint,
+          {
+            contents: [{ parts: [{ text: prompt }] }],
+            generationConfig
+          },
+          {
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': this.geminiApiKey
+            },
+            timeout: opts.timeout
+          }
+        );
+
+        this.consecutiveErrors = 0;
+        this.usage.calls++;
+
+        const meta = response.data?.usageMetadata;
+        if (meta) {
+          this.usage.promptTokens += meta.promptTokenCount || 0;
+          this.usage.outputTokens += (meta.candidatesTokenCount || 0) + (meta.thoughtsTokenCount || 0);
+        }
+
+        const parts = response.data?.candidates?.[0]?.content?.parts || [];
+        const rawText = parts.map((p: any) => p.text || '').join('');
+        const cleanedJson = this.extractJsonString(rawText);
+        return JSON.parse(cleanedJson);
+      } catch (err: any) {
+        const status = err?.response?.status;
+        const errMsg = err?.response?.data?.error?.message || err?.message || String(err);
+
+        // Model doesn't accept thinkingConfig -> disable and retry immediately
+        if (status === 400 && this.supportsGeminiThinkingConfig && /thinking/i.test(errMsg)) {
+          this.supportsGeminiThinkingConfig = false;
+          continue;
+        }
+
+        // Model not found -> try next fallback model if available
+        if (status === 404) {
+          const currentIdx = GEMINI_FALLBACK_MODELS.indexOf(this.model);
+          const nextModel = GEMINI_FALLBACK_MODELS[currentIdx + 1];
+          if (nextModel) {
+            console.warn(`LLM Matcher: Model "${this.model}" returned 404, falling back to "${nextModel}".`);
+            this.model = nextModel;
+            continue;
+          }
+        }
+
+        // Rate limit or transient server error -> backoff and retry
+        if ((status === 429 || status === 503 || status === 500) && attempt < maxAttempts) {
+          const retryAfterSec = parseInt(err?.response?.headers?.['retry-after'] || '0', 10);
+          const delayMs = retryAfterSec > 0 ? retryAfterSec * 1000 : 2000 * Math.pow(2, attempt - 1);
+          console.warn(
+            `LLM Matcher: Gemini HTTP ${status} during ${opts.label}, retrying in ${Math.round(delayMs / 1000)}s (attempt ${attempt}/${maxAttempts})...`
+          );
+          await this.sleep(delayMs);
+          continue;
+        }
+
+        // Invalid API key / auth error -> disable immediately
+        if (status === 401 || status === 403) {
+          this.disabledDueToErrors = true;
+          console.error(`LLM Matcher: Gemini auth error (HTTP ${status}): ${errMsg}. Disabling LLM for this run.`);
+          return null;
+        }
+
+        this.recordFailure(err, opts.label, errMsg);
+        return null;
+      }
+    }
+
+    return null;
+  }
+
+  private async generateJsonOllama(
+    prompt: string,
+    opts: { timeout: number; numPredict: number; label: string }
+  ): Promise<any | null> {
+    if (!this.model) return null;
 
     const sendRequest = async (includeThink: boolean) => {
       const body: Record<string, any> = {
@@ -408,44 +589,49 @@ ${JSON.stringify(batchPayload, null, 2)}`;
       if (includeThink) {
         body.think = false;
       }
-      return axios.post(this.url, body, { timeout: opts.timeout });
+      return axios.post(this.ollamaUrl, body, { timeout: opts.timeout });
     };
 
     try {
       let response;
       try {
-        response = await sendRequest(this.supportsThinkParam);
+        response = await sendRequest(this.supportsOllamaThinkParam);
       } catch (err: any) {
-        // Older Ollama versions or some models may reject the `think` parameter with HTTP 400
-        if (this.supportsThinkParam && err?.response?.status === 400) {
+        if (this.supportsOllamaThinkParam && err?.response?.status === 400) {
           console.log('LLM Matcher: Model/Ollama rejected `think: false`; retrying without `think` parameter.');
-          this.supportsThinkParam = false;
+          this.supportsOllamaThinkParam = false;
           response = await sendRequest(false);
         } else {
           throw err;
         }
       }
 
-      this.consecutiveTimeouts = 0;
+      this.consecutiveErrors = 0;
+      this.usage.calls++;
+      this.usage.promptTokens += response.data?.prompt_eval_count || 0;
+      this.usage.outputTokens += response.data?.eval_count || 0;
 
       const rawResponse = response.data?.response || '';
       const cleanedJson = this.extractJsonString(rawResponse);
       return JSON.parse(cleanedJson);
     } catch (err: any) {
-      const msg = err?.message || String(err);
-      const isTimeout = err?.code === 'ECONNABORTED' || /timeout/i.test(msg);
-      if (isTimeout) {
-        this.consecutiveTimeouts++;
-        if (this.consecutiveTimeouts >= MAX_CONSECUTIVE_TIMEOUTS) {
-          this.disabledDueToErrors = true;
-          console.warn(
-            `LLM Matcher: Hit ${MAX_CONSECUTIVE_TIMEOUTS} consecutive timeouts. Disabling local LLM calls for the rest of this run.`
-          );
-        }
-      }
-      console.error(`LLM Matcher: Error during ${opts.label}:`, msg);
+      this.recordFailure(err, opts.label, err?.message || String(err));
       return null;
     }
+  }
+
+  private recordFailure(err: any, label: string, msg: string): void {
+    const isTimeout = err?.code === 'ECONNABORTED' || /timeout/i.test(msg);
+    if (isTimeout) {
+      this.consecutiveErrors++;
+      if (this.consecutiveErrors >= MAX_CONSECUTIVE_TIMEOUTS) {
+        this.disabledDueToErrors = true;
+        console.warn(
+          `LLM Matcher: Hit ${MAX_CONSECUTIVE_TIMEOUTS} consecutive timeouts. Disabling LLM calls for the rest of this run.`
+        );
+      }
+    }
+    console.error(`LLM Matcher: Error during ${label}:`, msg);
   }
 
   private extractJsonString(rawResponse: string): string {
@@ -477,6 +663,10 @@ ${JSON.stringify(batchPayload, null, 2)}`;
     const normalized = text.replace(/\s+/g, ' ').trim();
     if (normalized.length <= maxLen) return normalized;
     return normalized.slice(0, maxLen - 1) + '…';
+  }
+
+  private sleep(ms: number): Promise<void> {
+    return new Promise(resolve => setTimeout(resolve, ms));
   }
 
   private loadCache(): LlmCacheData {

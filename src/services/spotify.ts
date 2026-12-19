@@ -127,13 +127,19 @@ export class SpotifyService {
    */
   async initialize(): Promise<void> {
     try {
-      // Check if we have stored tokens
+      // Check if we have stored tokens or an env refresh token
       if (await this.loadTokens()) {
-        console.log('Successfully loaded stored token');
+        console.log('Successfully loaded Spotify token');
         return;
       }
 
-      // No stored tokens, need to authenticate
+      if (process.env.CI === 'true' || process.env.NON_INTERACTIVE === 'true') {
+        throw new Error(
+          'Spotify authentication failed in non-interactive/CI mode. Check SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET, and SPOTIFY_REFRESH_TOKEN.'
+        );
+      }
+
+      // No stored tokens, need to authenticate interactively
       console.log('No stored token found. Starting authorization flow...');
       await this.startAuthFlow();
     } catch (error) {
@@ -143,27 +149,33 @@ export class SpotifyService {
   }
 
   /**
-   * Load stored tokens if available
+   * Load stored tokens from disk or initialize directly from SPOTIFY_REFRESH_TOKEN env var
    */
   private async loadTokens(): Promise<boolean> {
     try {
-      if (!fs.existsSync(this.tokenPath)) {
-        return false;
+      if (fs.existsSync(this.tokenPath)) {
+        const tokenData = JSON.parse(fs.readFileSync(this.tokenPath, 'utf8'));
+
+        this.spotifyApi.setAccessToken(tokenData.accessToken);
+        this.spotifyApi.setRefreshToken(tokenData.refreshToken);
+
+        if (Date.now() > tokenData.expiresAt) {
+          console.log('Access token expired, refreshing...');
+          await this.refreshAccessToken();
+        }
+
+        return true;
       }
 
-      const tokenData = JSON.parse(fs.readFileSync(this.tokenPath, 'utf8'));
-      
-      // Set the access token
-      this.spotifyApi.setAccessToken(tokenData.accessToken);
-      this.spotifyApi.setRefreshToken(tokenData.refreshToken);
-
-      // Check if token is expired and refresh if needed
-      if (Date.now() > tokenData.expiresAt) {
-        console.log('Access token expired, refreshing...');
+      const envRefreshToken = process.env.SPOTIFY_REFRESH_TOKEN?.trim();
+      if (envRefreshToken) {
+        console.log('Using SPOTIFY_REFRESH_TOKEN from environment, refreshing access token...');
+        this.spotifyApi.setRefreshToken(envRefreshToken);
         await this.refreshAccessToken();
+        return true;
       }
-      
-      return true;
+
+      return false;
     } catch (error) {
       console.error('Error loading tokens:', error);
       return false;
@@ -260,18 +272,29 @@ export class SpotifyService {
   private async refreshAccessToken(): Promise<void> {
     try {
       const data = await this.spotifyApi.refreshAccessToken();
-      
-      // Set the new access token
+
+      // Set the new access token (and rotated refresh token if Spotify returned one)
       this.spotifyApi.setAccessToken(data.body.access_token);
-      
-      // Update the stored token
+      if (data.body.refresh_token) {
+        this.spotifyApi.setRefreshToken(data.body.refresh_token);
+        if (process.env.CI === 'true') {
+          console.warn(
+            'Spotify returned a new refresh_token. If future CI runs fail auth, update the SPOTIFY_REFRESH_TOKEN secret.'
+          );
+        }
+      }
+
+      // Update the stored token file when present locally
       if (fs.existsSync(this.tokenPath)) {
         const tokenData = JSON.parse(fs.readFileSync(this.tokenPath, 'utf8'));
         tokenData.accessToken = data.body.access_token;
+        if (data.body.refresh_token) {
+          tokenData.refreshToken = data.body.refresh_token;
+        }
         tokenData.expiresAt = Date.now() + data.body.expires_in * 1000;
         fs.writeFileSync(this.tokenPath, JSON.stringify(tokenData));
       }
-      
+
       console.log('Successfully refreshed access token');
     } catch (error) {
       console.error('Error refreshing access token:', error);
