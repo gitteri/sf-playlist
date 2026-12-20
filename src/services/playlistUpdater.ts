@@ -7,7 +7,12 @@ import { MeowWolfService } from './meowWolf';
 import { ElReyCourtService } from './elReyCourt';
 import { TheMysticService } from './theMystic';
 import { Lensic360Service } from './lensic360';
-import { LlmMatcher, GenreClassificationInput } from './llmMatcher';
+import {
+  LlmMatcher,
+  GenreClassificationInput,
+  VerifyMatchInput,
+  ExtractArtistsInput
+} from './llmMatcher';
 import { Concert } from '../types/concert';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -101,236 +106,293 @@ export class PlaylistUpdater {
       console.log(`Found ${allArtists.length} unique artists across all sources`);
       
       let addedArtists = 0;
-      let addedTracks = 0;
       let trackIds: string[] = [];
       let unknownArtists: string[] = [];
-      
-      // Find artists on Spotify and get their top tracks
+
+      type SpotifyArtist = {
+        id: string;
+        name: string;
+        popularity: number;
+        imageUrl?: string;
+        genres?: string[];
+      };
+
+      interface ArtistState {
+        artist: string;
+        venue: string;
+        description: string;
+        skippedByMapping: boolean;
+        fromManualMapping: boolean;
+        artistResult: SpotifyArtist | null;
+        splitArtists: string[];
+      }
+
+      // Phase 1: Search Spotify for all unique primary artists
+      const artistStates: ArtistState[] = [];
+      const primaryVerifyQueue: VerifyMatchInput[] = [];
+
       for (const artist of allArtists) {
-        console.log(`Processing artist: ${artist}`);
-        
-        // Find associated venue for warning validation
-        const associateConcert = validConcerts.find(c => c.artist.toLowerCase().trim() === artist.toLowerCase().trim());
+        const associateConcert = validConcerts.find(
+          c => c.artist.toLowerCase().trim() === artist.toLowerCase().trim()
+        );
         const venue = associateConcert ? associateConcert.venue : '';
-        
-        let artistResult = null;
+        const description = associateConcert?.description || '';
         const mapping = this.checkArtistMapping(artist, mappings);
-        
-        if (mapping) {
-          if (mapping.shouldSkip) {
-            console.log(`  - Mapped to skip: "${artist}". Skipping Spotify search.`);
-            unknownArtists.push(artist);
-            continue;
-          } else if (mapping.id) {
-            console.log(`  - Found manual mapping for "${artist}" -> Spotify ID: ${mapping.id}`);
-            artistResult = await this.spotifyService.getArtistById(mapping.id);
-          }
+
+        if (mapping?.shouldSkip) {
+          console.log(`Mapped to skip: "${artist}". Skipping Spotify search.`);
+          unknownArtists.push(artist);
+          artistStates.push({
+            artist,
+            venue,
+            description,
+            skippedByMapping: true,
+            fromManualMapping: true,
+            artistResult: null,
+            splitArtists: []
+          });
+          continue;
         }
-        
-        if (!mapping) {
+
+        let artistResult: SpotifyArtist | null = null;
+        if (mapping?.id) {
+          console.log(`Found manual mapping for "${artist}" -> Spotify ID: ${mapping.id}`);
+          artistResult = await this.spotifyService.getArtistById(mapping.id);
+        } else {
           artistResult = await this.spotifyService.searchArtist(artist);
           if (!artistResult) {
             const cleanedArtist = this.cleanArtist(artist);
             if (cleanedArtist !== artist) {
-              console.log(`  - Trying cleaned artist name: "${cleanedArtist}"`);
               artistResult = await this.spotifyService.searchArtist(cleanedArtist);
             }
           }
           if (artistResult && this.isSmallVenue(venue)) {
-            const description = associateConcert?.description || '';
             const topTrackNames = await this.spotifyService.getArtistTopTrackNames(artistResult.id, 3);
-            const isValid = await this.validateSpotifyMatch(
-              artist,
-              artistResult.name,
-              artistResult.popularity,
+            primaryVerifyQueue.push({
+              key: `primary:${artistStates.length}`,
+              artistName: artist,
               venue,
-              description,
-              artistResult.genres || [],
+              eventDescription: description,
+              spotifyArtistName: artistResult.name,
+              spotifyGenres: artistResult.genres || [],
+              spotifyPopularity: artistResult.popularity,
               topTrackNames
-            );
-            if (!isValid) {
-              artistResult = null;
-            }
+            });
           }
         }
-        
-        let artistId = artistResult ? artistResult.id : null;
-        let imageUrl = artistResult ? artistResult.imageUrl : undefined;
-        
-        if (!artistId) {
-          // Try splitting co-headliners/support acts if the combined name wasn't found
-          const separators = [/\s+\/\/\s+/, /\s+\/\s+/, /\s+w\/\s+/i, /\s+with\s+/i, /\s+feat\.?\s+/i, /\s+ft\.?\s+/i, /\s+and\s+/i, /\s+&\s+/, /\s+\+\s+/];
-          let splitArtists: string[] = [];
-          
-          for (const separator of separators) {
-            if (separator.test(artist)) {
-              // Special rule: if separator is "and", "&", or "+", check if the right side indicates a single collective/band name
-              // (e.g. "and the Variants", "Mumford & Sons", "Caleb & Company", "Bob & Friends", "Singer & Band")
-              if (separator.source.includes('and') || separator.source.includes('&') || separator.source.includes('\\+')) {
-                const parts = artist.split(separator);
-                if (parts.length > 1) {
-                  const rightSide = parts[1].trim().toLowerCase();
-                  
-                  // Common band suffix/collective nouns
-                  const collectiveNouns = [
-                    'the', 'company', 'co', 'co.', 'sons', 'friends', 'band', 'orchestra', 
-                    'family', 'associates', 'crew', 'gang', 'trio', 'quartet', 'quintet', 
-                    'group', 'collective', 'ensemble', 'players', 'singers', 'chorus', 
-                    'boys', 'girls', 'brothers', 'sisters', 'his', 'her', 'their'
-                  ];
-                  
-                  const isCollective = collectiveNouns.some(word => {
-                    if (word === 'the' || word === 'his' || word === 'her' || word === 'their') {
-                      return rightSide.startsWith(word + ' ') || rightSide.startsWith(word + '\t');
-                    } else {
-                      return rightSide === word || rightSide.startsWith(word + ' ') || rightSide.endsWith(' ' + word) || rightSide.includes(' ' + word + ' ');
-                    }
-                  });
-                  
-                  if (isCollective) {
-                    console.log(`  - Combined name "${artist}" matches a collective suffix pattern, treating as a single band/artist name and skipping split.`);
-                    continue; // Skip splitting for this separator
-                  }
-                }
-              }
-              
-              splitArtists = artist.split(separator).map(s => s.trim()).filter(s => s.length > 0);
-              break; // Use the first separator that matches
-            }
+
+        artistStates.push({
+          artist,
+          venue,
+          description,
+          skippedByMapping: false,
+          fromManualMapping: Boolean(mapping),
+          artistResult,
+          splitArtists: []
+        });
+      }
+
+      // Phase 2: Batch-verify primary small-venue Spotify matches with LLM
+      if (primaryVerifyQueue.length > 0) {
+        const verifyResults = await this.llmMatcher.verifyMatchesBatch(primaryVerifyQueue);
+        for (const item of primaryVerifyQueue) {
+          const idx = parseInt(item.key.replace('primary:', ''), 10);
+          const state = artistStates[idx];
+          const llmMatch = verifyResults.get(item.key) || null;
+          const isValid = this.applyMatchDecision(item, llmMatch);
+          if (!isValid) {
+            state.artistResult = null;
+          }
+        }
+      }
+
+      // Phase 3: Split unmatched artists by separators, then batch-extract from descriptions with LLM
+      const extractQueue: ExtractArtistsInput[] = [];
+      for (let i = 0; i < artistStates.length; i++) {
+        const state = artistStates[i];
+        if (state.skippedByMapping || state.artistResult) continue;
+
+        const splitArtists = this.splitCombinedArtists(state.artist);
+        if (splitArtists.length > 1) {
+          state.splitArtists = splitArtists;
+        } else if (state.description.trim().length > 15) {
+          extractQueue.push({
+            key: `extract:${i}`,
+            eventName: state.artist,
+            description: state.description
+          });
+        }
+      }
+
+      if (extractQueue.length > 0) {
+        const extractedMap = await this.llmMatcher.extractArtistsBatch(extractQueue);
+        for (const item of extractQueue) {
+          const idx = parseInt(item.key.replace('extract:', ''), 10);
+          const extracted = extractedMap.get(item.key);
+          if (extracted && extracted.length > 0) {
+            artistStates[idx].splitArtists = extracted;
+          }
+        }
+      }
+
+      // Phase 4: Search Spotify for all split/extracted sub-artists and batch-verify small-venue matches
+      interface SubArtistState {
+        parentIdx: number;
+        name: string;
+        skippedByMapping: boolean;
+        artistResult: SpotifyArtist | null;
+      }
+
+      const subArtistStatesByParent = new Map<number, SubArtistState[]>();
+      const subVerifyQueue: VerifyMatchInput[] = [];
+
+      for (let i = 0; i < artistStates.length; i++) {
+        const state = artistStates[i];
+        if (state.skippedByMapping || state.artistResult) continue;
+
+        const hasDistinctSubArtists =
+          state.splitArtists.length > 1 ||
+          (state.splitArtists.length === 1 &&
+            state.splitArtists[0].toLowerCase().trim() !== state.artist.toLowerCase().trim());
+
+        if (!hasDistinctSubArtists) continue;
+
+        const subs: SubArtistState[] = [];
+        for (let j = 0; j < state.splitArtists.length; j++) {
+          const subArtist = state.splitArtists[j];
+          const subMapping = this.checkArtistMapping(subArtist, mappings);
+
+          if (subMapping?.shouldSkip) {
+            unknownArtists.push(subArtist);
+            subs.push({ parentIdx: i, name: subArtist, skippedByMapping: true, artistResult: null });
+            continue;
           }
 
-          if (splitArtists.length <= 1 && associateConcert?.description) {
-            console.log(`  - Combined name not found on Spotify. Attempting LLM-based artist extraction from description...`);
-            const extracted = await this.llmMatcher.extractArtistsFromDescription(artist, associateConcert.description);
-            if (extracted && extracted.length > 0) {
-              console.log(`  - LLM extracted artist(s): ${extracted.join(', ')}`);
-              splitArtists = extracted;
-            }
-          }
-          
-          if (splitArtists.length > 1 || (splitArtists.length === 1 && splitArtists[0].toLowerCase().trim() !== artist.toLowerCase().trim())) {
-            console.log(`  - Combined name not found on Spotify. Processing extracted/split artists: ${splitArtists.join(', ')}`);
-            const subArtistsList: any[] = [];
-            for (const subArtist of splitArtists) {
-              const subCleaned = this.cleanArtist(subArtist);
-              let subArtistResult = null;
-              const subMapping = this.checkArtistMapping(subArtist, mappings);
-              
-              if (subMapping) {
-                if (subMapping.shouldSkip) {
-                  console.log(`    - Split artist mapped to skip: "${subArtist}"`);
-                  unknownArtists.push(subArtist);
-                  subArtistsList.push({
-                    name: subArtist,
-                    spotifyId: undefined
-                  });
-                  continue;
-                } else if (subMapping.id) {
-                  console.log(`    - Found manual mapping for split artist "${subArtist}" -> Spotify ID: ${subMapping.id}`);
-                  subArtistResult = await this.spotifyService.getArtistById(subMapping.id);
-                }
-              }
-              
-              if (!subMapping) {
-                subArtistResult = await this.spotifyService.searchArtist(subCleaned);
-                if (subArtistResult && this.isSmallVenue(venue)) {
-                  const description = associateConcert?.description || '';
-                  const topTrackNames = await this.spotifyService.getArtistTopTrackNames(subArtistResult.id, 3);
-                  const isValid = await this.validateSpotifyMatch(
-                    subArtist,
-                    subArtistResult.name,
-                    subArtistResult.popularity,
-                    venue,
-                    description,
-                    subArtistResult.genres || [],
-                    topTrackNames
-                  );
-                  if (!isValid) {
-                    subArtistResult = null;
-                  }
-                }
-              }
-              
-              let subArtistId = subArtistResult ? subArtistResult.id : null;
-              let subImageUrl = subArtistResult ? subArtistResult.imageUrl : undefined;
-              let subGenres = subArtistResult ? subArtistResult.genres : [];
-              let subTracks: string[] = [];
-
-              if (subArtistId) {
-                const topTracks = await this.spotifyService.getArtistTopTracks(subArtistId, 3);
-                if (topTracks.length > 0) {
-                  console.log(`    - Found ${topTracks.length} tracks for split artist "${subArtist}"`);
-                  subTracks = topTracks;
-                  trackIds = [...trackIds, ...topTracks];
-                  addedArtists++;
-                  addedTracks += topTracks.length;
-                  
-                  // Associate track IDs with the parent concert
-                  validConcerts.forEach(c => {
-                    if (c.artist.toLowerCase().trim() === artist.toLowerCase().trim()) {
-                      if (!c.trackIds) c.trackIds = [];
-                      c.trackIds = [...c.trackIds, ...topTracks];
-                      // Use the first sub-artist image found as the concert's background image
-                      if (subImageUrl && !c.artistImageUrl) c.artistImageUrl = subImageUrl;
-                      
-                      // Merge genres
-                      if (subGenres && subGenres.length > 0) {
-                        if (!c.genres) c.genres = [];
-                        c.genres = [...new Set([...c.genres, ...subGenres])];
-                      }
-                    }
-                  });
-                }
-              } else {
-                console.log(`    - Could not find split artist "${subArtist}" on Spotify`);
-                unknownArtists.push(subArtist);
-              }
-
-              subArtistsList.push({
-                name: subArtist,
-                spotifyId: subArtistId || undefined,
-                artistImageUrl: subImageUrl || undefined,
-                genres: subGenres && subGenres.length > 0 ? subGenres : undefined,
-                trackIds: subTracks.length > 0 ? subTracks : undefined
+          let subArtistResult: SpotifyArtist | null = null;
+          if (subMapping?.id) {
+            subArtistResult = await this.spotifyService.getArtistById(subMapping.id);
+          } else {
+            const subCleaned = this.cleanArtist(subArtist);
+            subArtistResult = await this.spotifyService.searchArtist(subCleaned);
+            if (subArtistResult && this.isSmallVenue(state.venue)) {
+              const topTrackNames = await this.spotifyService.getArtistTopTrackNames(subArtistResult.id, 3);
+              subVerifyQueue.push({
+                key: `sub:${i}:${j}`,
+                artistName: subArtist,
+                venue: state.venue,
+                eventDescription: state.description,
+                spotifyArtistName: subArtistResult.name,
+                spotifyGenres: subArtistResult.genres || [],
+                spotifyPopularity: subArtistResult.popularity,
+                topTrackNames
               });
             }
-            
-            // Assign sub-artists to parent concerts
-            validConcerts.forEach(c => {
-              if (c.artist.toLowerCase().trim() === artist.toLowerCase().trim()) {
-                c.subArtists = subArtistsList;
+          }
+
+          subs.push({ parentIdx: i, name: subArtist, skippedByMapping: false, artistResult: subArtistResult });
+        }
+        subArtistStatesByParent.set(i, subs);
+      }
+
+      if (subVerifyQueue.length > 0) {
+        const subVerifyResults = await this.llmMatcher.verifyMatchesBatch(subVerifyQueue);
+        for (const item of subVerifyQueue) {
+          const [, parentIdxStr, subIdxStr] = item.key.split(':');
+          const subs = subArtistStatesByParent.get(parseInt(parentIdxStr, 10));
+          const subState = subs?.[parseInt(subIdxStr, 10)];
+          if (!subState) continue;
+
+          const llmMatch = subVerifyResults.get(item.key) || null;
+          const isValid = this.applyMatchDecision(item, llmMatch);
+          if (!isValid) {
+            subState.artistResult = null;
+          }
+        }
+      }
+
+      // Phase 5: Attach verified Spotify tracks, images, genres, and subArtists to concerts
+      for (let i = 0; i < artistStates.length; i++) {
+        const state = artistStates[i];
+        if (state.skippedByMapping) continue;
+
+        if (state.artistResult) {
+          const artistId = state.artistResult.id;
+          const imageUrl = state.artistResult.imageUrl;
+          const topTracks = await this.spotifyService.getArtistTopTracks(artistId, 3);
+          if (topTracks.length === 0) {
+            continue;
+          }
+
+          trackIds = [...trackIds, ...topTracks];
+          addedArtists++;
+
+          validConcerts.forEach(c => {
+            if (c.artist.toLowerCase().trim() === state.artist.toLowerCase().trim()) {
+              c.trackIds = topTracks;
+              c.spotifyId = artistId;
+              if (imageUrl && !c.artistImageUrl) c.artistImageUrl = imageUrl;
+              if (state.artistResult?.genres && state.artistResult.genres.length > 0) {
+                c.genres = state.artistResult.genres;
               }
-            });
-            continue; // Skip the rest of the main loop for the combined name
-          }
-          
-          console.log(`  - Could not find artist "${artist}" on Spotify, skipping`);
-          unknownArtists.push(artist);
-          continue;
-        }
-        
-        const topTracks = await this.spotifyService.getArtistTopTracks(artistId, 3);
-        if (topTracks.length === 0) {
-          console.log(`  - No tracks found for artist "${artist}", skipping`);
-          continue;
-        }
-        
-        console.log(`  - Found ${topTracks.length} tracks for artist "${artist}"`);
-        trackIds = [...trackIds, ...topTracks];
-        addedArtists++;
-        addedTracks += topTracks.length;
- 
-        // Associate track IDs, artist image URL, and genres with the concert
-        validConcerts.forEach(c => {
-          if (c.artist.toLowerCase().trim() === artist.toLowerCase().trim()) {
-            c.trackIds = topTracks;
-            c.spotifyId = artistId || undefined;
-            if (imageUrl && !c.artistImageUrl) c.artistImageUrl = imageUrl;
-            if (artistResult?.genres && artistResult.genres.length > 0) {
-              c.genres = artistResult.genres;
             }
+          });
+          continue;
+        }
+
+        const subs = subArtistStatesByParent.get(i);
+        if (subs && subs.length > 0) {
+          const subArtistsList: any[] = [];
+          for (const sub of subs) {
+            if (sub.skippedByMapping) {
+              subArtistsList.push({ name: sub.name, spotifyId: undefined });
+              continue;
+            }
+
+            const subArtistId = sub.artistResult?.id || null;
+            const subImageUrl = sub.artistResult?.imageUrl;
+            const subGenres = sub.artistResult?.genres || [];
+            let subTracks: string[] = [];
+
+            if (subArtistId) {
+              const topTracks = await this.spotifyService.getArtistTopTracks(subArtistId, 3);
+              if (topTracks.length > 0) {
+                subTracks = topTracks;
+                trackIds = [...trackIds, ...topTracks];
+                addedArtists++;
+
+                validConcerts.forEach(c => {
+                  if (c.artist.toLowerCase().trim() === state.artist.toLowerCase().trim()) {
+                    if (!c.trackIds) c.trackIds = [];
+                    c.trackIds = [...c.trackIds, ...topTracks];
+                    if (subImageUrl && !c.artistImageUrl) c.artistImageUrl = subImageUrl;
+                    if (subGenres.length > 0) {
+                      if (!c.genres) c.genres = [];
+                      c.genres = [...new Set([...c.genres, ...subGenres])];
+                    }
+                  }
+                });
+              }
+            } else {
+              unknownArtists.push(sub.name);
+            }
+
+            subArtistsList.push({
+              name: sub.name,
+              spotifyId: subArtistId || undefined,
+              artistImageUrl: subImageUrl || undefined,
+              genres: subGenres.length > 0 ? subGenres : undefined,
+              trackIds: subTracks.length > 0 ? subTracks : undefined
+            });
           }
-        });
+
+          validConcerts.forEach(c => {
+            if (c.artist.toLowerCase().trim() === state.artist.toLowerCase().trim()) {
+              c.subArtists = subArtistsList;
+            }
+          });
+        } else {
+          unknownArtists.push(state.artist);
+        }
       }
 
       // Classify missing genres using batched LLM calls (with persistent disk cache)
@@ -628,6 +690,87 @@ export class PlaylistUpdater {
       }
     }
     return null;
+  }
+
+  private splitCombinedArtists(artist: string): string[] {
+    const separators = [
+      /\s+\/\/\s+/,
+      /\s+\/\s+/,
+      /\s+w\/\s+/i,
+      /\s+with\s+/i,
+      /\s+feat\.?\s+/i,
+      /\s+ft\.?\s+/i,
+      /\s+and\s+/i,
+      /\s+&\s+/,
+      /\s+\+\s+/
+    ];
+
+    const collectiveNouns = [
+      'the', 'company', 'co', 'co.', 'sons', 'friends', 'band', 'orchestra',
+      'family', 'associates', 'crew', 'gang', 'trio', 'quartet', 'quintet',
+      'group', 'collective', 'ensemble', 'players', 'singers', 'chorus',
+      'boys', 'girls', 'brothers', 'sisters', 'his', 'her', 'their'
+    ];
+
+    for (const separator of separators) {
+      if (!separator.test(artist)) continue;
+
+      if (separator.source.includes('and') || separator.source.includes('&') || separator.source.includes('\\+')) {
+        const parts = artist.split(separator);
+        if (parts.length > 1) {
+          const rightSide = parts[1].trim().toLowerCase();
+          const isCollective = collectiveNouns.some(word => {
+            if (word === 'the' || word === 'his' || word === 'her' || word === 'their') {
+              return rightSide.startsWith(word + ' ') || rightSide.startsWith(word + '\t');
+            }
+            return (
+              rightSide === word ||
+              rightSide.startsWith(word + ' ') ||
+              rightSide.endsWith(' ' + word) ||
+              rightSide.includes(' ' + word + ' ')
+            );
+          });
+          if (isCollective) {
+            continue;
+          }
+        }
+      }
+
+      return artist
+        .split(separator)
+        .map(s => s.trim())
+        .filter(s => s.length > 0);
+    }
+
+    return [];
+  }
+
+  private applyMatchDecision(
+    item: VerifyMatchInput,
+    llmMatch: { match: boolean; reason: string } | null
+  ): boolean {
+    if (llmMatch !== null) {
+      if (llmMatch.match === false) {
+        console.log(
+          `  [LLM Matcher] Rejected match: "${item.artistName}" vs Spotify "${item.spotifyArtistName}" (Popularity: ${item.spotifyPopularity}). Reason: ${llmMatch.reason}`
+        );
+        return false;
+      }
+      console.log(
+        `  [LLM Matcher] Confirmed match: "${item.artistName}" vs Spotify "${item.spotifyArtistName}". Reason: ${llmMatch.reason}`
+      );
+      return true;
+    }
+
+    if (item.spotifyPopularity > 40) {
+      console.warn(
+        `\n[WARNING] Suspicious Spotify match for local artist "${item.artistName}" at small venue "${item.venue}".\n` +
+          `          Matched Spotify Artist: "${item.spotifyArtistName}" (Popularity: ${item.spotifyPopularity}).\n` +
+          `          If this is incorrect, please override it in artist_mappings.json by setting "${item.artistName}": null\n`
+      );
+    }
+
+    return true;
   }
 
   private isSmallVenue(venue: string): boolean {

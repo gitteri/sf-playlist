@@ -8,6 +8,23 @@ export interface MatchResult {
   reason: string;
 }
 
+export interface VerifyMatchInput {
+  key: string;
+  artistName: string;
+  venue: string;
+  eventDescription: string;
+  spotifyArtistName: string;
+  spotifyGenres: string[];
+  spotifyPopularity: number;
+  topTrackNames: string[];
+}
+
+export interface ExtractArtistsInput {
+  key: string;
+  eventName: string;
+  description: string;
+}
+
 export interface GenreClassificationInput {
   key: string;
   artistName: string;
@@ -43,18 +60,15 @@ const VALID_GENRES = new Set([
 
 const CURRENT_EXTRACT_VERSION = 2;
 const MAX_CONSECUTIVE_TIMEOUTS = 5;
-const DEFAULT_GENRE_BATCH_SIZE = 15;
+const DEFAULT_BATCH_SIZE = 15;
 
 const GEMINI_FALLBACK_MODELS = [
-  'gemini-2.5-flash-lite',
-  'gemini-2.5-flash',
-  'gemini-3.5-flash-lite'
+  'gemini-3.5-flash-lite',
+  'gemini-3.8-flash'
 ];
 
 // Standard paid-tier pricing per 1M tokens (USD) for cost estimation
 const GEMINI_PRICING_PER_1M: Record<string, { input: number; output: number }> = {
-  'gemini-2.5-flash-lite': { input: 0.10, output: 0.40 },
-  'gemini-2.5-flash': { input: 0.30, output: 2.50 },
   'gemini-3.5-flash-lite': { input: 0.30, output: 2.50 },
   'gemini-3.8-flash': { input: 0.75, output: 3.75 }
 };
@@ -69,6 +83,7 @@ export class LlmMatcher {
   private supportsGeminiThinkingConfig = true;
   private consecutiveErrors = 0;
   private disabledDueToErrors = false;
+  private lastGeminiCallAt = 0;
   private cachePath = path.join(process.cwd(), 'llm_cache.json');
   private cache: LlmCacheData;
   private usage: LlmUsageStats = {
@@ -140,7 +155,12 @@ export class LlmMatcher {
    * Print a clear summary of LLM calls, cache hits, token usage, and estimated USD cost.
    */
   logUsageSummary(): void {
-    const providerLabel = this.provider === 'gemini' ? `Google AI Studio (${this.model})` : this.provider === 'ollama' ? `Local Ollama (${this.model})` : 'None';
+    const providerLabel =
+      this.provider === 'gemini'
+        ? `Google AI Studio (${this.model})`
+        : this.provider === 'ollama'
+          ? `Local Ollama (${this.model})`
+          : 'None';
     const totalTokens = this.usage.promptTokens + this.usage.outputTokens;
     let costLine = '$0.00 (local)';
 
@@ -149,20 +169,34 @@ export class LlmMatcher {
       const inputCost = (this.usage.promptTokens / 1_000_000) * pricing.input;
       const outputCost = (this.usage.outputTokens / 1_000_000) * pricing.output;
       const totalCost = inputCost + outputCost;
-      costLine = `~$${totalCost.toFixed(5)} paid-tier equiv (in: $${pricing.input}/1M, out: $${pricing.output}/1M; $0 on AI Studio free tier)`;
+      costLine = `~$${totalCost.toFixed(5)} (in: $${pricing.input}/1M, out: $${pricing.output}/1M)`;
     }
 
     console.log(
       `\nLLM Usage Summary:\n` +
-      `  Provider:    ${providerLabel}\n` +
-      `  API Calls:   ${this.usage.calls} (${this.usage.cacheHits} served from llm_cache.json)\n` +
-      `  Tokens:      ${totalTokens.toLocaleString()} total (${this.usage.promptTokens.toLocaleString()} prompt + ${this.usage.outputTokens.toLocaleString()} output)\n` +
-      `  Est. Cost:   ${costLine}\n`
+        `  Provider:    ${providerLabel}\n` +
+        `  API Calls:   ${this.usage.calls} (${this.usage.cacheHits} served from llm_cache.json)\n` +
+        `  Tokens:      ${totalTokens.toLocaleString()} total (${this.usage.promptTokens.toLocaleString()} prompt + ${this.usage.outputTokens.toLocaleString()} output)\n` +
+        `  Est. Cost:   ${costLine}\n`
     );
   }
 
+  private getVerifyCacheKey(params: {
+    artistName: string;
+    venue: string;
+    spotifyArtistName: string;
+    spotifyPopularity: number;
+  }): string {
+    return `${params.artistName.toLowerCase().trim()}::${params.venue.toLowerCase().trim()}::${params.spotifyArtistName.toLowerCase().trim()}::${params.spotifyPopularity}`;
+  }
+
+  private getExtractCacheKey(eventName: string, description: string): string {
+    const descHash = crypto.createHash('sha1').update(description.trim()).digest('hex').slice(0, 12);
+    return `${eventName.toLowerCase().trim()}::${descHash}`;
+  }
+
   /**
-   * Verify if a Spotify artist match is correct using the LLM (with persistent caching)
+   * Verify a single Spotify artist match (with persistent caching)
    */
   async verifyMatch(params: {
     artistName: string;
@@ -173,119 +207,250 @@ export class LlmMatcher {
     spotifyPopularity: number;
     topTrackNames: string[];
   }): Promise<MatchResult | null> {
-    const cacheKey = `${params.artistName.toLowerCase().trim()}::${params.venue.toLowerCase().trim()}::${params.spotifyArtistName.toLowerCase().trim()}::${params.spotifyPopularity}`;
-    if (this.cache.verify[cacheKey]) {
-      this.usage.cacheHits++;
-      return this.cache.verify[cacheKey];
-    }
-
-    const isAvailable = await this.initialize();
-    if (!isAvailable || !this.model) return null;
-
-    const shortDesc = this.truncate(params.eventDescription || 'No description available', 400);
-    const prompt = `You are an expert music researcher verifying if a local concert booking matches a specific Spotify artist profile.
-
-Local Event Details:
-- Booked Artist: ${params.artistName}
-- Venue: ${params.venue} (Santa Fe, NM)
-- Event Description: ${shortDesc}
-
-Spotify Candidate Profile:
-- Spotify Artist Name: ${params.spotifyArtistName}
-- Genres: ${JSON.stringify(params.spotifyGenres)}
-- Popularity (0-100): ${params.spotifyPopularity}
-- Top Track Names: ${JSON.stringify(params.topTrackNames)}
-
-Does this Spotify artist profile match the local artist booked for the Santa Fe concert?
-
-Be extremely strict and conservative. We want to avoid adding tracks from the wrong artist to the playlist.
-Consider these rules:
-1. Name Match: The name must be an exact match or a very close variant.
-2. Popularity & Venue: If the venue is a small local bar, lounge, or hotel, and the Spotify artist has high popularity (e.g. > 45), they are likely a major artist/band and NOT this local booking (unless the description/tour details explicitly confirm they are touring).
-3. Obscure Artists (Popularity <= 10 or Empty Genres): There are often multiple different obscure/amateur artists who share the same name on Spotify. If the Spotify artist has empty genres and very low popularity, do NOT assume they match just because the name is the same. Look closely at the top track names and the local event description.
-   - If the event description describes acoustic styles ("jazz standards", "classical piano", "traditional folk/bluegrass", "Spanish guitar"), but the Spotify candidate's top tracks are "Lunatic", "Paranoid", "Heavy Metal", "Techno Mix" or other names that conflict with that style, you must REJECT the match.
-   - If the event description describes a specific acoustic/traditional style and the Spotify candidate has no matching genres or tracks showing that style, reject the match due to lack of positive alignment.
-4. Generic/Empty Descriptions: If the event description is generic or brief, but the Spotify candidate's name matches exactly and is a distinct proper band/artist name (not a generic dictionary word or common phrase like "rock", "soul", "beyond", "cocktail", "pool party"), you should confirm the match unless there is active evidence of a conflict. Only reject if the name itself is highly generic, or if the tracks/genres suggest a completely different style than typical local bookings.
-
-Respond with a JSON object:
-{
-  "match": true/false,
-  "reason": "Brief explanation referencing specific track names, genres, or descriptions"
-}`;
-
-    const parsedResult = await this.generateJson(prompt, {
-      timeout: 45000,
-      numPredict: 256,
-      label: `match verification for "${params.artistName}"`
-    });
-    if (!parsedResult) return null;
-
-    const result: MatchResult = {
-      match:
-        typeof parsedResult.match === 'string'
-          ? parsedResult.match.toLowerCase() === 'true'
-          : Boolean(parsedResult.match),
-      reason: parsedResult.reason || 'No reason provided'
-    };
-
-    this.cache.verify[cacheKey] = result;
-    this.saveCache();
-    return result;
+    const results = await this.verifyMatchesBatch(
+      [{ key: 'single', ...params }],
+      1
+    );
+    return results.get('single') || null;
   }
 
   /**
-   * Extract performing artist names from an event description (with persistent caching)
+   * Batch-verify Spotify artist matches against local event details (15 per LLM call, cached on disk).
    */
-  async extractArtistsFromDescription(eventName: string, description: string): Promise<string[] | null> {
-    const trimmedDesc = description.trim();
-    if (trimmedDesc.length < 15) return null;
+  async verifyMatchesBatch(
+    items: VerifyMatchInput[],
+    batchSize: number = DEFAULT_BATCH_SIZE
+  ): Promise<Map<string, MatchResult>> {
+    const results = new Map<string, MatchResult>();
+    const uncached: { item: VerifyMatchInput; cacheKey: string }[] = [];
+    const seenCacheKeys = new Map<string, VerifyMatchInput[]>();
 
-    const descHash = crypto.createHash('sha1').update(trimmedDesc).digest('hex').slice(0, 12);
-    const cacheKey = `${eventName.toLowerCase().trim()}::${descHash}`;
-    if (cacheKey in this.cache.extract) {
-      this.usage.cacheHits++;
-      return this.cache.extract[cacheKey];
+    for (const item of items) {
+      const cacheKey = this.getVerifyCacheKey(item);
+      if (this.cache.verify[cacheKey]) {
+        this.usage.cacheHits++;
+        results.set(item.key, this.cache.verify[cacheKey]);
+      } else {
+        const list = seenCacheKeys.get(cacheKey);
+        if (list) {
+          list.push(item);
+        } else {
+          seenCacheKeys.set(cacheKey, [item]);
+          uncached.push({ item, cacheKey });
+        }
+      }
+    }
+
+    if (uncached.length === 0) {
+      return results;
     }
 
     const isAvailable = await this.initialize();
-    if (!isAvailable || !this.model) return null;
+    if (!isAvailable || !this.model) {
+      return results;
+    }
 
-    const prompt = `You are a strict music booking assistant. Given the title of a local event and its description, extract ONLY the actual musical artist/band names who are physically performing live at this specific event.
+    const totalBatches = Math.ceil(uncached.length / batchSize);
+    console.log(
+      `LLM Matcher: Verifying ${uncached.length} uncached Spotify match(es) in ${totalBatches} batch(es) (${results.size} served from cache)...`
+    );
+
+    for (let i = 0; i < uncached.length; i += batchSize) {
+      if (this.disabledDueToErrors) break;
+
+      const batch = uncached.slice(i, i + batchSize);
+      const batchNum = Math.floor(i / batchSize) + 1;
+      const batchPayload = batch.map(({ item }, idx) => ({
+        id: String(idx + 1),
+        bookedArtist: item.artistName,
+        venue: `${item.venue} (Santa Fe, NM)`,
+        description: this.truncate(item.eventDescription || 'No description available', 300),
+        spotifyName: item.spotifyArtistName,
+        spotifyGenres: item.spotifyGenres,
+        spotifyPopularity: item.spotifyPopularity,
+        topTracks: item.topTrackNames
+      }));
+
+      const prompt = `You are an expert music researcher verifying whether each local Santa Fe concert booking matches its candidate Spotify artist profile.
+
+Be strict and conservative to avoid adding tracks from the wrong artist:
+1. Name Match: Must be an exact match or very close variant.
+2. Popularity & Venue: At a small local bar, restaurant, lounge, gallery, or hotel, a Spotify artist with high popularity (> 45) is usually a major national artist and NOT this local booking unless the description explicitly confirms they are touring.
+3. Obscure Artists (Popularity <= 10 or empty genres): Many unrelated amateurs share names on Spotify. Look closely at topTracks and description. Reject if the track names or genres conflict with the event's musical style (e.g. classical/folk/jazz recital vs heavy metal/electronic/post-rock/novelty tracks) or if a specific traditional/acoustic style has zero positive alignment.
+4. Generic/Empty Descriptions: If the description is brief/generic and the name is a distinct proper artist/band name (not a generic word like "rock", "soul", "inventions") with no conflicting evidence, confirm the match.
+
+Return ONLY a JSON object mapping each item "id" string to {"match": boolean, "reason": "brief explanation"}:
+{
+  "results": {
+    "1": { "match": true, "reason": "..." },
+    "2": { "match": false, "reason": "..." }
+  }
+}
+
+Candidates:
+${JSON.stringify(batchPayload, null, 2)}`;
+
+      const parsed = await this.generateJson(prompt, {
+        timeout: 60000,
+        numPredict: Math.max(1024, batch.length * 140),
+        label: `batch match verification ${batchNum}/${totalBatches}`
+      });
+
+      const resultMap = parsed?.results && typeof parsed.results === 'object' ? parsed.results : parsed;
+      let resolved = 0;
+
+      if (resultMap && typeof resultMap === 'object') {
+        for (let idx = 0; idx < batch.length; idx++) {
+          const { cacheKey } = batch[idx];
+          const raw = resultMap[String(idx + 1)];
+          if (raw && typeof raw === 'object' && 'match' in raw) {
+            const matchResult: MatchResult = {
+              match:
+                typeof raw.match === 'string'
+                  ? raw.match.toLowerCase() === 'true'
+                  : Boolean(raw.match),
+              reason: String(raw.reason || 'No reason provided')
+            };
+            this.cache.verify[cacheKey] = matchResult;
+            for (const dup of seenCacheKeys.get(cacheKey) || []) {
+              results.set(dup.key, matchResult);
+            }
+            resolved++;
+          }
+        }
+      }
+
+      if (resolved > 0) {
+        this.saveCache();
+      }
+      console.log(`  - Verify batch ${batchNum}/${totalBatches}: resolved ${resolved}/${batch.length}`);
+    }
+
+    return results;
+  }
+
+  /**
+   * Extract performing artist names from a single event description (with persistent caching)
+   */
+  async extractArtistsFromDescription(eventName: string, description: string): Promise<string[] | null> {
+    if (description.trim().length < 15) return null;
+    const results = await this.extractArtistsBatch(
+      [{ key: 'single', eventName, description }],
+      1
+    );
+    return results.has('single') ? results.get('single')! : null;
+  }
+
+  /**
+   * Batch-extract performing artist names from event descriptions (15 per LLM call, cached on disk).
+   */
+  async extractArtistsBatch(
+    items: ExtractArtistsInput[],
+    batchSize: number = DEFAULT_BATCH_SIZE
+  ): Promise<Map<string, string[]>> {
+    const results = new Map<string, string[]>();
+    const uncached: { item: ExtractArtistsInput; cacheKey: string }[] = [];
+    const seenCacheKeys = new Map<string, ExtractArtistsInput[]>();
+
+    for (const item of items) {
+      const trimmedDesc = (item.description || '').trim();
+      if (trimmedDesc.length < 15) continue;
+
+      const cacheKey = this.getExtractCacheKey(item.eventName, trimmedDesc);
+      if (cacheKey in this.cache.extract) {
+        this.usage.cacheHits++;
+        results.set(item.key, this.cache.extract[cacheKey]);
+      } else {
+        const list = seenCacheKeys.get(cacheKey);
+        if (list) {
+          list.push(item);
+        } else {
+          seenCacheKeys.set(cacheKey, [item]);
+          uncached.push({ item: { ...item, description: trimmedDesc }, cacheKey });
+        }
+      }
+    }
+
+    if (uncached.length === 0) {
+      return results;
+    }
+
+    const isAvailable = await this.initialize();
+    if (!isAvailable || !this.model) {
+      return results;
+    }
+
+    const totalBatches = Math.ceil(uncached.length / batchSize);
+    console.log(
+      `LLM Matcher: Extracting artists from ${uncached.length} uncached event description(s) in ${totalBatches} batch(es) (${results.size} served from cache)...`
+    );
+
+    for (let i = 0; i < uncached.length; i += batchSize) {
+      if (this.disabledDueToErrors) break;
+
+      const batch = uncached.slice(i, i + batchSize);
+      const batchNum = Math.floor(i / batchSize) + 1;
+      const batchPayload = batch.map(({ item }, idx) => ({
+        id: String(idx + 1),
+        title: item.eventName,
+        description: this.truncate(item.description, 450)
+      }));
+
+      const prompt = `You are a strict music booking assistant. For each numbered local event below, extract ONLY the actual musical artist/band names who are physically performing live at that specific event.
 
 CRITICAL EXCLUSIONS — NEVER extract:
-1. Musical influences, styles, or famous artists whose music is covered, evoked, or played by a tribute band or DJ (e.g., if a bio says "evokes Ray Charles, Van Morrison, and James Taylor", or an event is "Bad Bunny Night" or "Tribute to Wayne Shorter", do NOT extract Ray Charles, Van Morrison, James Taylor, Bad Bunny, or Wayne Shorter!).
-2. Past collaborators, mentors, or resume credits (e.g., "has toured/recorded with Dianne Reeves, George Duke, Esperanza Spalding" — do NOT extract those past collaborators!).
-3. Subjects of films, art/photography exhibitions, or talks (e.g., a photography show about John Lennon / The Beatles is NOT a live concert by John Lennon or The Beatles!).
+1. Musical influences, styles, or famous artists whose music is covered, evoked, or played by a tribute band or DJ (e.g. "evokes Ray Charles, Van Morrison, James Taylor", "Bad Bunny Night", "Tribute to Wayne Shorter" -> do NOT extract those famous names!).
+2. Past collaborators, mentors, or resume credits (e.g. "has toured/recorded with Dianne Reeves, George Duke, Esperanza Spalding" -> do NOT extract past collaborators!).
+3. Subjects of films, art/photography exhibitions, or talks (e.g. a photography show about John Lennon / The Beatles is NOT a live concert by John Lennon or The Beatles!).
 4. Presenters, venues, hosts, sponsors, or generic labels like "live DJ" or "band".
 
 If only one real local performer is named (e.g. "Bob Maus"), return ONLY ["Bob Maus"].
-If this is a DJ theme night, cover/tribute night with no named live band, or a non-concert event (like an art/photo exhibit), return {"artists": []}.
+If an event is a DJ theme night, cover/tribute night with no named live band, or a non-concert (e.g. photo exhibit), return [].
 
-Event Title: ${eventName}
-Event Description: ${this.truncate(trimmedDesc, 600)}
-
-Respond with a JSON object:
+Return ONLY a JSON object mapping each event "id" string to its array of performing artist names:
 {
-  "artists": ["Artist Name 1", "Artist Name 2"]
+  "results": {
+    "1": ["Artist Name 1"],
+    "2": []
+  }
 }
-Provide ONLY the JSON response.`;
 
-    const parsedResult = await this.generateJson(prompt, {
-      timeout: 30000,
-      numPredict: 256,
-      label: `artist extraction for "${eventName}"`
-    });
-    if (!parsedResult || !Array.isArray(parsedResult.artists)) {
-      return null;
+Events:
+${JSON.stringify(batchPayload, null, 2)}`;
+
+      const parsed = await this.generateJson(prompt, {
+        timeout: 60000,
+        numPredict: Math.max(1024, batch.length * 100),
+        label: `batch artist extraction ${batchNum}/${totalBatches}`
+      });
+
+      const resultMap = parsed?.results && typeof parsed.results === 'object' ? parsed.results : parsed;
+      let resolved = 0;
+
+      if (resultMap && typeof resultMap === 'object') {
+        for (let idx = 0; idx < batch.length; idx++) {
+          const { cacheKey } = batch[idx];
+          const rawArtists = resultMap[String(idx + 1)];
+          if (Array.isArray(rawArtists)) {
+            const artists = rawArtists
+              .map((a: any) => String(a).trim())
+              .filter((a: string) => a.length > 0);
+            this.cache.extract[cacheKey] = artists;
+            for (const dup of seenCacheKeys.get(cacheKey) || []) {
+              results.set(dup.key, artists);
+            }
+            resolved++;
+          }
+        }
+      }
+
+      if (resolved > 0) {
+        this.saveCache();
+      }
+      console.log(`  - Extract batch ${batchNum}/${totalBatches}: resolved ${resolved}/${batch.length}`);
     }
 
-    const artists = parsedResult.artists
-      .map((a: any) => String(a).trim())
-      .filter((a: string) => a.length > 0);
-
-    this.cache.extract[cacheKey] = artists;
-    this.saveCache();
-    return artists;
+    return results;
   }
 
   /**
@@ -293,55 +458,8 @@ Provide ONLY the JSON response.`;
    */
   async classifyGenre(artistName: string, description: string, venue: string): Promise<string[] | null> {
     const cacheKey = artistName.toLowerCase().trim();
-    if (this.cache.genres[cacheKey]) {
-      this.usage.cacheHits++;
-      return this.cache.genres[cacheKey];
-    }
-
-    const isAvailable = await this.initialize();
-    if (!isAvailable || !this.model) return null;
-
-    const prompt = `You are a music genre classifier. Given a music artist/band name, the venue, and the event description, classify their music into one or more of these standard categories:
-- Rock / Alternative
-- Folk / Country / Bluegrass
-- Jazz / Blues / Funk
-- Electronic / EDM / DJ
-- Hip Hop / Rap
-- Pop
-- Reggae / Latin / World
-- Classical
-
-Rules:
-1. Choose the most appropriate category or categories. You can return multiple if they apply.
-2. If it is impossible to determine any of the categories based on the information provided, respond with: ["Other"].
-3. Return only standard categories from the list above. Do not invent new ones.
-
-Artist Name: ${artistName}
-Venue: ${venue}
-Event Description: ${this.truncate(description, 400)}
-
-Respond with a JSON object:
-{
-  "genres": ["Category 1", "Category 2"]
-}
-Provide ONLY the JSON response.`;
-
-    const parsedResult = await this.generateJson(prompt, {
-      timeout: 30000,
-      numPredict: 128,
-      label: `genre classification for "${artistName}"`
-    });
-    if (!parsedResult || !Array.isArray(parsedResult.genres)) {
-      return null;
-    }
-
-    const genres = this.sanitizeGenres(parsedResult.genres);
-    if (genres.length > 0) {
-      this.cache.genres[cacheKey] = genres;
-      this.saveCache();
-      return genres;
-    }
-    return null;
+    const res = await this.classifyGenresBatch([{ key: cacheKey, artistName, venue, description }], 1);
+    return res.get(cacheKey) || null;
   }
 
   /**
@@ -350,7 +468,7 @@ Provide ONLY the JSON response.`;
    */
   async classifyGenresBatch(
     items: GenreClassificationInput[],
-    batchSize: number = DEFAULT_GENRE_BATCH_SIZE
+    batchSize: number = DEFAULT_BATCH_SIZE
   ): Promise<Map<string, string[]>> {
     const results = new Map<string, string[]>();
     const uncached: GenreClassificationInput[] = [];
@@ -418,7 +536,7 @@ ${JSON.stringify(batchPayload, null, 2)}`;
 
       const parsed = await this.generateJson(prompt, {
         timeout: 60000,
-        numPredict: Math.max(512, batch.length * 48),
+        numPredict: Math.max(1024, batch.length * 80),
         label: `batch genre classification ${batchNum}/${totalBatches}`
       });
 
@@ -444,19 +562,7 @@ ${JSON.stringify(batchPayload, null, 2)}`;
         this.saveCache();
       }
 
-      console.log(`  - Batch ${batchNum}/${totalBatches}: classified ${batchResolved}/${batch.length} artists`);
-
-      if (batchResolved === 0 && !this.disabledDueToErrors) {
-        for (const item of batch) {
-          if (this.disabledDueToErrors) break;
-          const single = await this.classifyGenre(item.artistName, item.description, item.venue);
-          if (single && single.length > 0) {
-            results.set(item.key, single);
-            this.cache.genres[item.key] = single;
-          }
-        }
-        this.saveCache();
-      }
+      console.log(`  - Genre batch ${batchNum}/${totalBatches}: classified ${batchResolved}/${batch.length} artists`);
     }
 
     return results;
@@ -480,8 +586,18 @@ ${JSON.stringify(batchPayload, null, 2)}`;
   ): Promise<any | null> {
     if (!this.geminiApiKey || !this.model) return null;
 
+    const minDelayMs = parseInt(process.env.GEMINI_MIN_DELAY_MS || '0', 10);
     const maxAttempts = 4;
+
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (minDelayMs > 0) {
+        const sinceLast = Date.now() - this.lastGeminiCallAt;
+        if (sinceLast < minDelayMs) {
+          await this.sleep(minDelayMs - sinceLast);
+        }
+      }
+      this.lastGeminiCallAt = Date.now();
+
       const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(this.model)}:generateContent`;
       const generationConfig: Record<string, any> = {
         temperature: 0,
@@ -489,7 +605,7 @@ ${JSON.stringify(batchPayload, null, 2)}`;
         responseMimeType: 'application/json'
       };
       if (this.supportsGeminiThinkingConfig) {
-        generationConfig.thinkingConfig = { thinkingBudget: 0 };
+        generationConfig.thinkingConfig = { thinkingLevel: 'MINIMAL' };
       }
 
       try {
@@ -525,8 +641,11 @@ ${JSON.stringify(batchPayload, null, 2)}`;
         const status = err?.response?.status;
         const errMsg = err?.response?.data?.error?.message || err?.message || String(err);
 
-        // Model doesn't accept thinkingConfig -> disable and retry immediately
-        if (status === 400 && this.supportsGeminiThinkingConfig && /thinking/i.test(errMsg)) {
+        // If Gemini returns HTTP 400 while thinkingConfig is set, strip thinkingConfig and retry immediately
+        if (status === 400 && this.supportsGeminiThinkingConfig) {
+          console.log(
+            `LLM Matcher: Gemini HTTP 400 with thinkingConfig (${errMsg}); retrying without thinkingConfig.`
+          );
           this.supportsGeminiThinkingConfig = false;
           continue;
         }
@@ -542,12 +661,11 @@ ${JSON.stringify(batchPayload, null, 2)}`;
           }
         }
 
-        // Rate limit or transient server error -> backoff and retry
+        // Rate limit or transient server error -> honor Gemini's retryDelay hint or exponential backoff
         if ((status === 429 || status === 503 || status === 500) && attempt < maxAttempts) {
-          const retryAfterSec = parseInt(err?.response?.headers?.['retry-after'] || '0', 10);
-          const delayMs = retryAfterSec > 0 ? retryAfterSec * 1000 : 2000 * Math.pow(2, attempt - 1);
+          const delayMs = this.parseGeminiRetryDelayMs(err, attempt);
           console.warn(
-            `LLM Matcher: Gemini HTTP ${status} during ${opts.label}, retrying in ${Math.round(delayMs / 1000)}s (attempt ${attempt}/${maxAttempts})...`
+            `LLM Matcher: Gemini HTTP ${status} during ${opts.label}, retrying in ${Math.ceil(delayMs / 1000)}s (attempt ${attempt}/${maxAttempts})...`
           );
           await this.sleep(delayMs);
           continue;
@@ -566,6 +684,35 @@ ${JSON.stringify(batchPayload, null, 2)}`;
     }
 
     return null;
+  }
+
+  private parseGeminiRetryDelayMs(err: any, attempt: number): number {
+    const headerRetry = parseInt(err?.response?.headers?.['retry-after'] || '0', 10);
+    if (headerRetry > 0) {
+      return Math.min(headerRetry * 1000, 65000);
+    }
+
+    const errMsg = String(err?.response?.data?.error?.message || '');
+    const msgMatch = errMsg.match(/retry in\s+([\d.]+)s/i);
+    if (msgMatch) {
+      const secs = Math.ceil(parseFloat(msgMatch[1])) + 1;
+      if (secs > 0) return Math.min(secs * 1000, 65000);
+    }
+
+    const details = err?.response?.data?.error?.details;
+    if (Array.isArray(details)) {
+      for (const d of details) {
+        if (typeof d?.retryDelay === 'string') {
+          const dm = d.retryDelay.match(/([\d.]+)s/i);
+          if (dm) {
+            const secs = Math.ceil(parseFloat(dm[1])) + 1;
+            if (secs > 0) return Math.min(secs * 1000, 65000);
+          }
+        }
+      }
+    }
+
+    return 2000 * Math.pow(2, attempt - 1);
   }
 
   private async generateJsonOllama(
