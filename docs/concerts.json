@@ -7299,7 +7299,7 @@
   {
     "artist": "Tommy Luke",
     "venue": "El Rey Court",
-    "date": "2027-03-08T03:00:00.000Z",
+    "date": "2027-03-08T02:30:00.000Z",
     "hasTime": true,
     "listingUrl": "https://www.bandsintown.com/e/109260466?app_id=pkvts0on0m&came_from=287&utm_medium=api&utm_source=partner_api&utm_campaign=event",
     "sourceEventId": 20694057,
@@ -7549,7 +7549,7 @@
     "ticketUrl": "http://ticketmaster.evyy.net/c/253158/264167/4272?u=https%3a%2f%2fticketmaster.evyy.net%2fc%2f258147%2f271177%2f4272%3fu%3dhttps%253A%252F%252Fwww.ticketweb.com%252Fevent%252Ftyce-delk-the-bridge-at-santa-fe-tickets%252F15105543%26utm_medium%3daffiliate",
     "sourceEventId": 20672953,
     "sourceEventSlug": "tyce-delk",
-    "description": "Country artist Tyce Delk performs live.",
+    "description": "Tyce Delk performs a country music show at The Bridge.",
     "artistImageUrl": "https://citysparkstorage.blob.core.windows.net/portalimages/portalimages/HQC6Qucp7Uy5AbnP1R1tgg.large.png",
     "genres": [
       "Folk / Country / Bluegrass"
@@ -9511,48 +9511,13 @@
     "artistImageUrl": "https://citysparkstorage.blob.core.windows.net/portalimages/portalimages/0yGAUg7utU-ijJmrfOEMMw.large.png",
     "source": "Santa Fe Reporter",
     "trackIds": [
-      "39qNWleYhPQ2eOCkz11bJg",
-      "1b1atkur9uPX70b1EaxwH7",
-      "4ehJms6bOvtxSxZfpuGpgV",
-      "2ItphWEFaBjyNjdE6vicso",
-      "6VSytqsD204LzWBFPrzi8f",
-      "0KIhBoyD6xy6ggukL91auB"
+      "3ON7cdae9ZCfTMuEjgexVo",
+      "5eS8LKskmjsbMbLa5zduE8",
+      "0TZCJeuZ7vQAq9adiCpSu9"
     ],
+    "spotifyId": "1OXRyqrl9kf1ibiUN8ul74",
     "genres": [
-      "baroque",
-      "musique concrète",
-      "chamber music",
-      "contemporary classical"
-    ],
-    "subArtists": [
-      {
-        "name": "Guillermo Figueroa",
-        "spotifyId": "4rBpOjXpUl8assm2jkm5uh",
-        "artistImageUrl": "https://i.scdn.co/image/ab67616d0000b273e08946ad74b91f37409592cd",
-        "genres": [
-          "baroque",
-          "musique concrète"
-        ],
-        "trackIds": [
-          "39qNWleYhPQ2eOCkz11bJg",
-          "1b1atkur9uPX70b1EaxwH7",
-          "4ehJms6bOvtxSxZfpuGpgV"
-        ]
-      },
-      {
-        "name": "Ida Kavafian",
-        "spotifyId": "1G76CZqNJ0VjTHuiVR9WFD",
-        "artistImageUrl": "https://i.scdn.co/image/63b36e78554458d3c3514a3bcb96eaec9b81db80",
-        "genres": [
-          "chamber music",
-          "contemporary classical"
-        ],
-        "trackIds": [
-          "2ItphWEFaBjyNjdE6vicso",
-          "6VSytqsD204LzWBFPrzi8f",
-          "0KIhBoyD6xy6ggukL91auB"
-        ]
-      }
+      "Classical"
     ]
   },
   {
